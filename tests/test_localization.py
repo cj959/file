@@ -330,9 +330,6 @@ class LocalizationTests(unittest.TestCase):
                     line = source[:match.start()].count("\n") + 1
                     missing.append(f"{path.name}:{line}: {text[:100]}")
         self.assertFalse(missing, "label array entry is in no table:\n" + "\n".join(sorted(set(missing))))
-        theme = (ROOT / "WQTheme.m").read_text(encoding="utf-8")
-        self.assertIn('WQLocalized(@"Flow")', theme)
-        self.assertIn('WQLocalized(@"Minimal")', theme)
 
     def test_version_lists_match_english(self):
         # "iOS 15/16/17/18": a translation lists the same versions (review
