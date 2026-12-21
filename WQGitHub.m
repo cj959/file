@@ -206,6 +206,316 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
 
 @end
 
+static NSString *WQGHText(id value) { return [value isKindOfClass:NSString.class] ? value : @""; }
+
+static NSString *WQGHQuery(NSString *value)
+{
+    return [value stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet] ?: @"";
+}
+
+// GitHub redirects downloads to a storage host, which must not get the token.
+@interface WQGHRedirect : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation WQGHRedirect
+- (void)URLSession:(NSURLSession *)__unused session task:(NSURLSessionTask *)__unused task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)__unused response newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest *))done
+{
+    NSMutableURLRequest *next = [request mutableCopy];
+    [next setValue:nil forHTTPHeaderField:@"Authorization"];
+    done(next);
+}
+@end
+
+static void WQGHDownload(NSString *address, NSString *accept, NSString *name, void (^done)(NSURL *file, NSString *error))
+{
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:address]];
+    [request setValue:[@"Bearer " stringByAppendingString:WQGHToken() ?: @""] forHTTPHeaderField:@"Authorization"];
+    [request setValue:accept forHTTPHeaderField:@"Accept"];
+    NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name.lastPathComponent]];
+    NSURLSessionDownloadTask *task = [NSURLSession.sharedSession downloadTaskWithRequest:request
+        completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        [NSFileManager.defaultManager removeItemAtURL:file error:NULL];
+        BOOL ok = location && status == 200 && [NSFileManager.defaultManager moveItemAtURL:location toURL:file error:NULL];
+        NSString *problem = ok ? nil : error.localizedDescription ?: [NSString stringWithFormat:@"Download failed (%ld).", (long)status];
+        dispatch_async(dispatch_get_main_queue(), ^{ done(ok ? file : nil, problem); });
+    }];
+    task.delegate = [WQGHRedirect new];
+    [task resume];
+}
+
+static void WQGHShare(UIViewController *from, NSURL *file)
+{
+    UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
+    sheet.popoverPresentationController.sourceView = from.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(from.view.bounds), CGRectGetMidY(from.view.bounds), 1, 1);
+    [from presentViewController:sheet animated:YES completion:nil];
+}
+
+static void WQGHFetchShare(UIViewController *from, NSString *address, NSString *accept, NSString *name)
+{
+    from.navigationItem.prompt = @"Downloading…";
+    WQGHDownload(address, accept, name, ^(NSURL *file, NSString *error) {
+        from.navigationItem.prompt = nil;
+        if (file) WQGHShare(from, file);
+        else WQGHTell(from, error);
+    });
+}
+
+// A list of rows loaded from GitHub; each row does something when tapped.
+typedef void (^WQGHTap)(UIViewController *from);
+typedef void (^WQGHRows)(NSArray *rows, NSString *error);
+
+static NSDictionary *WQGHRow(NSString *title, NSString *detail, WQGHTap tap)
+{
+    return @{@"title": title, @"detail": detail, @"tap": [tap copy]};
+}
+
+@interface WQGitHubList : UITableViewController
+@property (nonatomic, copy) void (^loader)(WQGHRows done);
+@end
+
+@implementation WQGitHubList {
+    NSArray<NSDictionary *> *_rows;
+    NSString *_status;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.refreshControl = [UIRefreshControl new];
+    [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
+    [self load];
+}
+
+- (void)load
+{
+    _status = @"Loading…";
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    self.loader(^(NSArray *rows, NSString *error) { [weakSelf show:rows error:error]; });
+}
+
+- (void)show:(NSArray *)rows error:(NSString *)error
+{
+    _rows = rows;
+    _status = error ?: rows.count ? nil : @"Nothing here.";
+    [self.refreshControl endRefreshing];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)__unused t numberOfRowsInSection:(NSInteger)__unused s { return (NSInteger)_rows.count; }
+- (NSString *)tableView:(UITableView *)__unused t titleForFooterInSection:(NSInteger)__unused s { return _status; }
+
+- (UITableViewCell *)tableView:(UITableView *)__unused t cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    NSDictionary *row = _rows[(NSUInteger)indexPath.row];
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.textLabel.text = row[@"title"];
+    cell.textLabel.numberOfLines = 2;
+    cell.detailTextLabel.text = row[@"detail"];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    WQGHTap tap = _rows[(NSUInteger)indexPath.row][@"tap"];
+    tap(self);
+}
+
+@end
+
+static void WQGHPush(UIViewController *from, NSString *title, void (^loader)(WQGHRows done))
+{
+    WQGitHubList *list = [[WQGitHubList alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    list.title = title;
+    list.loader = loader;
+    [from.navigationController pushViewController:list animated:YES];
+}
+
+static void WQGHShowText(UIViewController *from, NSString *title, NSString *string)
+{
+    UIViewController *page = [UIViewController new];
+    page.title = title;
+    UITextView *text = [UITextView new];
+    text.editable = NO;
+    text.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    text.text = string;
+    page.view = text;
+    [from.navigationController pushViewController:page animated:YES];
+}
+
+static void WQGHChoose(UIViewController *from, NSString *title, NSArray<UIAlertAction *> *actions)
+{
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleAlert];
+    for (UIAlertAction *action in actions) [alert addAction:action];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [from presentViewController:alert animated:YES completion:nil];
+}
+
+static UIAlertAction *WQGHChoice(NSString *title, void (^run)(void))
+{
+    return [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) { run(); }];
+}
+
+// Puts `path` ("" = everything) back as it was in the tree `old`, as a new commit.
+static void WQGHRestore(UIViewController *from, NSString *repo, NSString *branch, NSString *path, NSString *old)
+{
+    WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/git/trees/%@?recursive=1", repo, old], nil, NO, ^(id tree, NSString *error) {
+        if (error || [tree[@"truncated"] boolValue]) { WQGHTell(from, error ?: @"Too large to restore here."); return; }
+        NSMutableDictionary *then = [NSMutableDictionary dictionary];
+        for (NSDictionary *entry in tree[@"tree"])
+            if (![entry[@"type"] isEqualToString:@"tree"]) then[entry[@"path"]] = entry;
+        NSString *message = [NSString stringWithFormat:@"Restore %@", path.length ? path : @"repository"];
+        WQGHRun(from, repo, branch, message, ^NSArray *(NSDictionary *now, NSString **problem) {
+            NSArray *wanted = path.length ? WQGHUnder(then, path) : then.allKeys;
+            if (!wanted.count) { *problem = @"It did not exist in that version."; return nil; }
+            NSMutableArray *changes = [NSMutableArray array];
+            for (NSString *key in (path.length ? WQGHUnder(now, path) : now.allKeys))
+                if (!then[key]) [changes addObject:WQGHEntry(key, now[key], NSNull.null)];
+            for (NSString *key in wanted)
+                if (![now[key][@"sha"] isEqual:then[key][@"sha"]]) [changes addObject:WQGHEntry(key, then[key], then[key][@"sha"])];
+            return changes;
+        }, ^{ WQGHTell(from, @"Restored."); });
+    });
+}
+
+static void WQGHHistory(UIViewController *from, NSString *repo, NSString *branch, NSString *path)
+{
+    NSString *address = [NSString stringWithFormat:@"/repos/%@/commits?per_page=100&sha=%@&path=%@", repo, WQGHQuery(branch), WQGHQuery(path)];
+    WQGHPush(from, @"History", ^(WQGHRows done) {
+        WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            for (NSDictionary *item in json) {
+                NSString *sha = item[@"sha"], *tree = item[@"commit"][@"tree"][@"sha"];
+                [rows addObject:WQGHRow(item[@"commit"][@"message"], item[@"commit"][@"author"][@"date"], ^(UIViewController *list) {
+                    WQGHChoose(list, [sha substringToIndex:7], @[
+                        WQGHChoice(@"View Changes", ^{
+                            WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/commits/%@", repo, sha], nil, NO, ^(id commit, NSString *e) {
+                                NSMutableString *out = [NSMutableString stringWithString:e ?: @""];
+                                for (NSDictionary *f in commit[@"files"])
+                                    [out appendFormat:@"=== %@ (%@)\n%@\n\n", f[@"filename"], f[@"status"], WQGHText(f[@"patch"])];
+                                WQGHShowText(list, @"Changes", out);
+                            });
+                        }),
+                        WQGHChoice(@"Restore This Version", ^{ WQGHRestore(list, repo, branch, path, tree); })]);
+                })];
+            }
+            done(rows, error);
+        });
+    });
+}
+
+static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch)
+{
+    NSString *api = [NSString stringWithFormat:@"/repos/%@/actions", repo];
+    WQGHPush(from, @"Actions", ^(WQGHRows done) {
+        WQGHSend(@"GET", [api stringByAppendingString:@"/runs?per_page=30"], nil, NO, ^(id json, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            [rows addObject:WQGHRow(@"Start a Workflow…", @"", ^(UIViewController *list) {
+                WQGHPush(list, @"Workflows", ^(WQGHRows loaded) {
+                    WQGHSend(@"GET", [api stringByAppendingString:@"/workflows"], nil, NO, ^(id all, NSString *e) {
+                        NSMutableArray *flows = [NSMutableArray array];
+                        for (NSDictionary *flow in all[@"workflows"])
+                            [flows addObject:WQGHRow(flow[@"name"], flow[@"path"], ^(UIViewController *page) {
+                                WQGHSend(@"POST", [NSString stringWithFormat:@"%@/workflows/%@/dispatches", api, flow[@"id"]],
+                                    @{@"ref": branch}, NO, ^(id __unused r, NSString *failed) { WQGHTell(page, failed ?: @"Started."); });
+                            })];
+                        loaded(flows, e);
+                    });
+                });
+            })];
+            for (NSDictionary *run in json[@"workflow_runs"]) {
+                NSString *one = [NSString stringWithFormat:@"%@/runs/%@", api, run[@"id"]];
+                NSString *state = [run[@"conclusion"] isKindOfClass:NSString.class] ? run[@"conclusion"] : WQGHText(run[@"status"]);
+                void (^post)(UIViewController *, NSString *) = ^(UIViewController *page, NSString *verb) {
+                    WQGHSend(@"POST", [NSString stringWithFormat:@"%@/%@", one, verb], nil, NO,
+                        ^(id __unused r, NSString *failed) { WQGHTell(page, failed ?: @"Done. Pull to refresh."); });
+                };
+                [rows addObject:WQGHRow(WQGHText(run[@"display_title"]), [NSString stringWithFormat:@"%@ · %@", state, run[@"created_at"]], ^(UIViewController *list) {
+                    WQGHChoose(list, state, @[
+                        WQGHChoice(@"Artifacts", ^{
+                            WQGHPush(list, @"Artifacts", ^(WQGHRows loaded) {
+                                WQGHSend(@"GET", [one stringByAppendingString:@"/artifacts"], nil, NO, ^(id all, NSString *e) {
+                                    NSMutableArray *found = [NSMutableArray array];
+                                    for (NSDictionary *a in all[@"artifacts"])
+                                        [found addObject:WQGHRow(a[@"name"], @"Download .zip", ^(UIViewController *page) {
+                                            WQGHFetchShare(page, a[@"archive_download_url"], @"application/vnd.github+json",
+                                                [a[@"name"] stringByAppendingString:@".zip"]);
+                                        })];
+                                    loaded(found, e);
+                                });
+                            });
+                        }),
+                        WQGHChoice(@"Jobs and Logs", ^{
+                            WQGHPush(list, @"Jobs", ^(WQGHRows loaded) {
+                                WQGHSend(@"GET", [one stringByAppendingString:@"/jobs"], nil, NO, ^(id all, NSString *e) {
+                                    NSMutableArray *jobs = [NSMutableArray array];
+                                    for (NSDictionary *job in all[@"jobs"])
+                                        [jobs addObject:WQGHRow(job[@"name"], WQGHText(job[@"conclusion"]), ^(UIViewController *page) {
+                                            NSString *log = [NSString stringWithFormat:@"https://api.github.com%@/jobs/%@/logs", api, job[@"id"]];
+                                            WQGHDownload(log, @"application/vnd.github+json", @"job.log", ^(NSURL *file, NSString *failed) {
+                                                NSString *string = file ? [NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:NULL] : nil;
+                                                if (string.length > 200000) string = [string substringFromIndex:string.length - 200000];
+                                                WQGHShowText(page, @"Log", string ?: failed ?: @"The log could not be read.");
+                                            });
+                                        })];
+                                    loaded(jobs, e);
+                                });
+                            });
+                        }),
+                        WQGHChoice(@"Run Again", ^{ post(list, @"rerun"); }),
+                        WQGHChoice(@"Cancel Run", ^{ post(list, @"cancel"); })]);
+                })];
+            }
+            done(rows, error);
+        });
+    });
+}
+
+static void WQGHReleases(UIViewController *from, NSString *repo)
+{
+    WQGHPush(from, @"Releases", ^(WQGHRows done) {
+        WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/releases", repo], nil, NO, ^(id json, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            for (NSDictionary *release in json)
+                for (NSDictionary *asset in release[@"assets"])
+                    [rows addObject:WQGHRow(asset[@"name"], release[@"tag_name"], ^(UIViewController *list) {
+                        WQGHFetchShare(list, asset[@"url"], @"application/octet-stream", asset[@"name"]);
+                    })];
+            done(rows, error);
+        });
+    });
+}
+
+// Files whose path contains `words`, or (inside == YES) whose text does.
+static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, NSString *words, BOOL inside)
+{
+    NSString *address = inside
+        ? [NSString stringWithFormat:@"/search/code?per_page=100&q=%@+repo:%@", WQGHQuery(words), repo]
+        : [NSString stringWithFormat:@"/repos/%@/git/trees/%@?recursive=1", repo, WQGHQuery(branch)];
+    WQGHPush(from, words, ^(WQGHRows done) {
+        WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            for (NSDictionary *item in json[inside ? @"items" : @"tree"]) {
+                NSString *path = item[@"path"], *sha = item[@"sha"];
+                if (!inside && (![item[@"type"] isEqualToString:@"blob"] || ![path localizedCaseInsensitiveContainsString:words])) continue;
+                [rows addObject:WQGHRow(path.lastPathComponent, path, ^(UIViewController *list) {
+                    WQGitHubEditor *editor = [WQGitHubEditor new];
+                    editor.repo = repo;
+                    editor.branch = branch;
+                    editor.path = path;
+                    editor.sha = sha;
+                    [list.navigationController pushViewController:editor animated:YES];
+                })];
+            }
+            done(rows, error);
+        });
+    });
+}
+
 // repo == nil lists repositories; otherwise the folder `path` of repo.
 @interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate>
 @property (nonatomic, copy) NSString *repo, *path, *branch;
@@ -272,7 +582,7 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
 - (void)askToken
 {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"GitHub Token"
-        message:@"Use a fine-grained token with read and write access to Contents (and Workflows, to change workflow files). Save an empty box to sign out."
+        message:@"Use a fine-grained token with read and write access to Contents (plus Actions, to start runs, and Workflows, to change workflow files). Save an empty box to sign out."
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) { field.secureTextEntry = YES; }];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -360,6 +670,20 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)find:(BOOL)inside
+{
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:inside ? @"Search Text" : @"Find Files"
+        message:inside ? @"Searches the default branch." : nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:nil];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Search" style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) {
+        NSString *words = weakAlert.textFields.firstObject.text;
+        if (words.length) WQGHFind(self, self.repo, self.branch, words, inside);
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)create:(NSString *)path
 {
     [self commit:[@"Create " stringByAppendingString:path] plan:^NSArray *(NSDictionary *files, NSString **problem) {
@@ -386,8 +710,18 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
         picker.delegate = weakSelf;
         [weakSelf presentViewController:picker animated:YES completion:nil];
     }];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithImage:[UIImage systemImageNamed:@"plus"] menu:[UIMenu menuWithChildren:@[file, folder, upload]]];
+    UIAction *(^item)(NSString *, NSString *, void (^)(void)) = ^(NSString *title, NSString *symbol, void (^run)(void)) {
+        return [UIAction actionWithTitle:title image:[UIImage systemImageNamed:symbol] identifier:nil handler:^(UIAction *__unused a) { run(); }];
+    };
+    NSArray *more = @[
+        item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
+        item(@"Find Files", @"magnifyingglass", ^{ [weakSelf find:NO]; }),
+        item(@"Search Text", @"text.magnifyingglass", ^{ [weakSelf find:YES]; }),
+        item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
+        item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo); })];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] menu:[UIMenu menuWithChildren:@[file, folder, upload]]],
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:more]]];
 }
 
 // Uploads the blobs one by one, then commits them all together. An existing
@@ -486,6 +820,8 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
         if ([item[@"type"] isEqualToString:@"file"])
             [actions addObject:[UIAction actionWithTitle:@"Share" image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil
                 handler:^(UIAction *__unused a) { [weakSelf share:item]; }]];
+        [actions addObject:[UIAction actionWithTitle:@"History" image:[UIImage systemImageNamed:@"clock"] identifier:nil
+            handler:^(UIAction *__unused a) { WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, path); }]];
         UIAction *del = [UIAction actionWithTitle:@"Delete" image:[UIImage systemImageNamed:@"trash"] identifier:nil
             handler:^(UIAction *__unused a) { [weakSelf remove:path]; }];
         del.attributes = UIMenuElementAttributesDestructive;
