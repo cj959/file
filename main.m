@@ -2166,11 +2166,19 @@ static void wq_delete_trees_flow(UIViewController *host, NSArray<NSString *> *pa
             void (^finish)(void) = ^{
                 if (!ok && !stopped)
                     wq_alert(host, @"Not everything was deleted",
+#ifdef WQ_NO_DELETE_BACKUP
+                             WQVerbatim(error ?: @"unknown error"));
+#else
                              WQVerbatim(WQLocalizedFormat(@"%lu files were deleted (copies are in Backups), then:\n%@", (unsigned long)done, error ?: @"unknown error")));
+#endif
                 // Stopped part-way: say what is already gone (review DR-55).
                 else if (stopped && done)
                     wq_alert(host, @"Stopped",
+#ifdef WQ_NO_DELETE_BACKUP
+                             WQVerbatim(WQLocalized(@"Cancelled")));
+#else
                              WQVerbatim(WQLocalizedFormat(@"Stopped after %lu files were deleted. Copies of deleted files are in Backups; the rest is still there.", (unsigned long)done)));
+#endif
                 finished();
             };
             wq_dismiss_hud(hud, finish);
@@ -2228,8 +2236,13 @@ static void wq_confirm_delete_folders_flow(UIViewController *host, NSArray<NSStr
             }
             NSString *title = paths.count == 1 ? WQLocalizedFormat(@"Delete “%@”?", paths.firstObject.lastPathComponent)
                                                : WQLocalizedFormat(@"Delete %lu items?", (unsigned long)paths.count);
+#ifdef WQ_NO_DELETE_BACKUP
+            NSMutableString *message = [WQLocalizedFormat(@"Selected: %lu. This permanently removes the selection and all its contents. It cannot be undone.",
+                (unsigned long)(total.regular + total.other)) mutableCopy];
+#else
             NSMutableString *message = [WQLocalizedFormat(@"%lu files (%@) in total, including everything in the folders. Each file is copied to Backups first and can be restored from Recently Deleted.",
                                                           (unsigned long)total.regular, wq_size_text(total.bytes)) mutableCopy];
+#endif
             if (total.other)
                 [message appendFormat:@"\n\n%@", WQLocalizedFormat(@"%lu links or special files (pipes, sockets) are removed without a backup and can't be restored.",
                                                                     (unsigned long)total.other)];
@@ -2268,9 +2281,15 @@ static void wq_confirm_delete_selection(UIViewController *host, NSArray<NSString
     NSString *title = paths.count == 1 ? WQLocalizedFormat(@"Delete “%@”?", paths.firstObject.lastPathComponent)
                                        : WQLocalizedFormat(@"Delete %lu items?", (unsigned long)paths.count);
     // Links and special files have no backup; say so instead of promising one.
+#ifdef WQ_NO_DELETE_BACKUP
+    (void)special;
+    UIAlertController *alert = wq_alert_controller(title, nil, UIAlertControllerStyleAlert);
+    alert.message = WQLocalizedFormat(@"Selected: %lu. This permanently removes the selection and all its contents. It cannot be undone.", (unsigned long)paths.count);
+#else
     UIAlertController *alert = wq_alert_controller(title, special
         ? @"Files are copied to Backups first. Links and special files (pipes, sockets) are removed without a backup and can't be restored."
         : @"Files are copied to Backups first.", UIAlertControllerStyleAlert);
+#endif
     [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
     [alert addAction:wq_alert_action(@"Delete", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
         leaveSelection();
@@ -5769,7 +5788,11 @@ static NSSet<NSString *> *wq_backed_up_bundle_ids(void)
             return;
         }
     } else if (item.isRegular) {
+#ifdef WQ_NO_DELETE_BACKUP
+        message = [NSString stringWithFormat:@"%@\n\n%@", item.path, WQLocalizedFormat(@"Selected: %lu. This permanently removes the selection and all its contents. It cannot be undone.", 1UL)];
+#else
         message = WQLocalizedFormat(@"%@\n\nA copy is kept in Backups.", item.path);
+#endif
     } else {
         message = WQLocalizedFormat(@"%@\n\nThis special file is removed; no backup is kept.", item.path);
     }
