@@ -2424,8 +2424,12 @@ static BOOL wq_delete_regular(NSString *path, const struct stat *st, NSString *u
 {
     WQMutation mutation;
     if (!wq_mutation_open(path, wq_version_for_stat(st), &mutation, O_RDONLY, errorText)) return NO;
+#ifndef WQ_NO_DELETE_BACKUP
     NSString *backup = nil;
     if (!wq_mutation_backup_into(path, &mutation, unitStamp, &backup, errorText)) { wq_mutation_close(&mutation); return NO; }
+#else
+    (void)unitStamp;   // deleting keeps no copy
+#endif
     const char *name = path.lastPathComponent.fileSystemRepresentation;
     // The name must still be the backed-up file right before it is unlinked.
     if (!wq_entry_is(mutation.parent, name, &mutation.before)) { wq_mutation_close(&mutation); return wq_selection_changed(errorText); }
@@ -2474,6 +2478,7 @@ static BOOL wq_delete_regular_at(int dir, NSString *path, const struct stat *st,
         wq_mutation_close(&mutation);
         return wq_selection_changed(errorText);
     }
+#ifndef WQ_NO_DELETE_BACKUP
     NSString *backupError = nil;
     if (!wq_backup_fd(path, mutation.fd, unitStamp, NULL, &backupError)) {
         wq_mutation_close(&mutation);
@@ -2481,6 +2486,9 @@ static BOOL wq_delete_regular_at(int dir, NSString *path, const struct stat *st,
         return NO;
     }
     WQ_MUTATION_HOOK(@"backedUp", path);
+#else
+    (void)unitStamp;
+#endif
     if (!wq_mutation_current(path, &mutation, YES, NULL) || !wq_entry_is(dir, name, &mutation.before)) {
         wq_mutation_close(&mutation);
         return wq_selection_changed(errorText);
@@ -2926,10 +2934,12 @@ BOOL wq_delete_set_expecting(NSString *path, NSDictionary<NSString *, NSNumber *
             break;
         }
         opened[count++] = member;
+#ifndef WQ_NO_DELETE_BACKUP
         if (!wq_mutation_backup_into(member, &mutations[count - 1], stamp, NULL, &e)) {
             failure = e; failedName = member.lastPathComponent;
             break;
         }
+#endif
     }
     void (^dropUnit)(void) = ^{
         NSString *dropError = nil;
