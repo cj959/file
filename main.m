@@ -1230,9 +1230,19 @@ static NSArray<NSDictionary *> *wq_favorites(void)
         if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"path"] isKindOfClass:NSString.class]) continue;
         if (entry[@"title"] && ![entry[@"title"] isKindOfClass:NSString.class]) continue;
         if (entry[@"readOnly"] && ![entry[@"readOnly"] isKindOfClass:NSNumber.class]) continue;
+        if (entry[@"alias"] && ![entry[@"alias"] isKindOfClass:NSString.class]) continue;
         [valid addObject:entry];
     }
     return valid;
+}
+
+// The folder's name, with the alias beside it. The alias only labels the
+// Favorite; the folder itself is never renamed.
+static NSString *wq_favorite_label(NSDictionary *entry)
+{
+    NSString *name = entry[@"title"] ?: [entry[@"path"] lastPathComponent];
+    NSString *alias = entry[@"alias"];
+    return alias.length ? [NSString stringWithFormat:@"%@ (%@)", name, alias] : name;
 }
 
 static NSUInteger wq_favorite_index(NSArray<NSDictionary *> *favorites, NSString *path);
@@ -1257,6 +1267,32 @@ void wq_set_favorite(NSString *path, NSString *_Nullable title, BOOL readOnly, B
     else if (!add && index != NSNotFound)
         [favorites removeObjectAtIndex:index];
     [NSUserDefaults.standardUserDefaults setObject:favorites forKey:kWQFavorites];
+}
+
+// Asks for a Favorite's alias; saving an empty field removes it.
+static void wq_prompt_favorite_alias(UIViewController *host, NSString *path, void (^changed)(void))
+{
+    NSUInteger index = wq_favorite_index(wq_favorites(), path);
+    if (!host || index == NSNotFound) return;
+    NSString *current = wq_favorites()[index][@"alias"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Alias" message:path
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) { field.text = current; }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) {
+        NSString *alias = [weakAlert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSMutableArray *favorites = [wq_favorites() mutableCopy];
+        NSUInteger at = wq_favorite_index(favorites, path);
+        if (at == NSNotFound) return;
+        NSMutableDictionary *entry = [favorites[at] mutableCopy];
+        entry[@"alias"] = alias.length ? alias : nil;
+        favorites[at] = entry;
+        [NSUserDefaults.standardUserDefaults setObject:favorites forKey:kWQFavorites];
+        changed();
+    }]];
+    [host presentViewController:alert animated:YES completion:nil];
 }
 
 // Moves the Favorite at `from` to `to` (issue #123). The indices are those of
@@ -7545,7 +7581,7 @@ static UIBarButtonItem *wq_recent_bar_button(UIViewController *host)
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"favorite"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"favorite"];
     UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
-    content.text = favorite[@"title"];
+    content.text = wq_favorite_label(favorite);
     content.secondaryText = favorite[@"path"];
     content.image = [UIImage systemImageNamed:@"star"];
     cell.contentConfiguration = content;
@@ -7603,7 +7639,11 @@ static UIBarButtonItem *wq_recent_bar_button(UIViewController *host)
             [weakSelf reloadFavorites];
         }];
         remove.attributes = UIMenuElementAttributesDestructive;
-        return [UIMenu menuWithChildren:@[copy, remove]];
+        UIAction *alias = [UIAction actionWithTitle:@"Set Alias" image:[UIImage systemImageNamed:@"tag"] identifier:nil
+                                            handler:^(UIAction *__unused a) {
+            wq_prompt_favorite_alias(weakSelf, path, ^{ [weakSelf reloadFavorites]; });
+        }];
+        return [UIMenu menuWithChildren:@[alias, copy, remove]];
     }];
 }
 
@@ -9747,7 +9787,12 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
             [weakSelf openPath:path title:entry[@"title"] ?: path.lastPathComponent];
         }];
         NSString *rowTitle = entry[@"title"] ?: path.lastPathComponent;
+        NSString *label = wq_favorite_label(entry);
         UIMenu *(^menuFor)(void) = ^UIMenu * {
+            UIAction *alias = [UIAction actionWithTitle:@"Set Alias" image:[UIImage systemImageNamed:@"tag"] identifier:nil
+                                                handler:^(UIAction *__unused a) {
+                wq_prompt_favorite_alias(weakSelf, path, ^{ [weakSelf rebuildFavorites]; });
+            }];
             UIAction *open = [UIAction actionWithTitle:WQLocalizedNullable(@"Open") image:[UIImage systemImageNamed:@"folder"] identifier:nil
                                                handler:^(UIAction *__unused a) { [weakSelf openPath:path title:rowTitle]; }];
             UIAction *copy = [UIAction actionWithTitle:WQLocalizedNullable(@"Copy Path") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil
@@ -9760,10 +9805,10 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
             remove.attributes = UIMenuElementAttributesDestructive;
             UIAction *window = [UIAction actionWithTitle:WQLocalizedNullable(@"Open in New Window") image:[UIImage systemImageNamed:@"plus.square.on.square"]
                                               identifier:nil handler:^(UIAction *__unused a) { wq_open_in_new_window(weakSelf, path, rowTitle, NO); }];
-            return [UIMenu menuWithTitle:rowTitle children:wq_windows_available() ? @[open, window, copy, remove] : @[open, copy, remove]];
+            return [UIMenu menuWithTitle:rowTitle children:wq_windows_available() ? @[open, window, alias, copy, remove] : @[open, alias, copy, remove]];
         };
         if (rows) {
-            WQPrismCardView *card = [[WQPrismCardView alloc] initWithTitle:rowTitle meta:[self shortPath:path]
+            WQPrismCardView *card = [[WQPrismCardView alloc] initWithTitle:label meta:[self shortPath:path]
                                                                     symbol:@"star" tone:@"amber" compact:NO];
             [card addAction:tap forControlEvents:UIControlEventTouchUpInside];
             card.moreButton.menu = menuFor();
@@ -9775,12 +9820,12 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
         }
         UIButton *button;
         if (flow) {
-            button = [[WQFlowFavoriteButton alloc] initWithTitle:entry[@"title"] ?: path.lastPathComponent];
+            button = [[WQFlowFavoriteButton alloc] initWithTitle:label];
             [button addAction:tap forControlEvents:UIControlEventTouchUpInside];
             [button.heightAnchor constraintEqualToConstant:52].active = YES;
         } else {
             UIButtonConfiguration *cfg = [UIButtonConfiguration tintedButtonConfiguration];
-            cfg.title = entry[@"title"] ?: path.lastPathComponent;
+            cfg.title = label;
             cfg.image = [UIImage systemImageNamed:@"star.fill"];
             cfg.imagePadding = 4;
             cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
