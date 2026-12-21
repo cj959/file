@@ -7615,19 +7615,16 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
 - (instancetype)initWithRadius:(CGFloat)radius;
 @end
 
-@implementation WQPrismGlassView {
-    UIVisualEffectView *_effect;
-}
+@implementation WQPrismGlassView
 
 - (void)themeChanged
 {
-    self.backgroundColor = _plainBackground ?: wq_theme_card() ?: [UIColor colorWithWhite:0.42 alpha:0.055];
+    self.backgroundColor = _plainBackground ?: UIColor.secondarySystemBackgroundColor;
 }
 
 - (void)setPlainBackground:(UIColor *)color
 {
     _plainBackground = color;
-    _effect.hidden = color != nil;
     [self themeChanged];
 }
 
@@ -7638,20 +7635,9 @@ static NSArray<UIColor *> *WQPrismTone(NSString *tone)
         self.layer.cornerRadius = radius;
         self.layer.cornerCurve = kCACornerCurveContinuous;
         self.clipsToBounds = YES;
-        self.backgroundColor = wq_theme_card() ?: [UIColor colorWithWhite:0.42 alpha:0.055];
+        self.backgroundColor = UIColor.secondarySystemBackgroundColor;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(themeChanged)
                                                    name:WQThemeChangedNotification object:nil];
-
-        _effect = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-        _effect.translatesAutoresizingMaskIntoConstraints = NO;
-        _effect.userInteractionEnabled = NO;
-        [self addSubview:_effect];
-        [NSLayoutConstraint activateConstraints:@[
-            [_effect.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [_effect.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-            [_effect.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-            [_effect.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        ]];
 
         _contentView = [UIView new];
         _contentView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -10484,7 +10470,7 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
     // section 2: Access Route, hotd0g Local Setup, Reset Access Cache (last, and
     // only where worse_query can run: it repairs worse_query's App Group cache)
     // section 0, row 11: Restore Windows
-    return section == 0 ? 12 : section == 1 ? 7 : (wq_worse_query_supported_os() ? 3 : 2);
+    return section == 0 ? 11 : section == 1 ? 7 : (wq_worse_query_supported_os() ? 3 : 2);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
@@ -10497,11 +10483,10 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
     if (section == 2) return wq_troubleshooting_footer();
     if (section == 1) return WQLocalized(@"Sharing Password: a fixed password for Wi-Fi Sharing instead of a new random one each time. It is kept in the keychain.");
     if (section != 0) return nil;
-    return [NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@",
+    return [NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@",
             WQLocalized(@"Allow Deleting: when off, nothing can be deleted: no Delete or swipe to delete in folders and backups, no Clear Data in Apps and no cleaning in the Cache Cleaner. Saving, moving and restoring still work.\n\nShow Item Counts: shows how many items each folder holds. Every subfolder has to be listed for this, which slows down folders with many subfolders, especially in other apps' data."),
             WQLocalized(@"Keep Data Before Restore: restoring an app or file backup first backs up what's there now, so a failed restore can be undone. When off, that backup is deleted once the restore succeeded."),
             WQLocalized(@"Reopen Last Folder: WQ Files starts in the folder you were in. Check for Updates: twice a day WQ Files reads the public release list on GitHub and shows a note when a new version is out; nothing about your device is sent."),
-            WQLocalized(@"Theme: the colors of the new design: the built-in ones, a color you pick, or themes you import."),
             WQLocalized(kWQFolderSizesFooter),
             WQLocalized(kWQStoreIconsFooter),
             WQLocalized(kWQShortcutsFooter),
@@ -10516,18 +10501,8 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     UIListContentConfiguration *c = [UIListContentConfiguration subtitleCellConfiguration];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (indexPath.section == 0 && indexPath.row == 7) {
-        UIListContentConfiguration *v = [UIListContentConfiguration valueCellConfiguration];
-        v.text = WQLocalizedNullable(@"Theme");
-        v.image = [UIImage systemImageNamed:@"paintpalette"];
-        WQTheme *theme = wq_active_theme();
-        NSString *active = wq_active_theme_id();
-        v.secondaryText = theme ? WQVerbatim(theme.name)
-            : WQLocalized([active isEqualToString:WQThemeCustomColor] ? @"Custom Color" : @"Default");
-        cell.contentConfiguration = v;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return cell;
-    }
+    // Row 7 was Theme: later rows keep their old numbers below.
+    if (indexPath.section == 0 && indexPath.row >= 7) indexPath = [NSIndexPath indexPathForRow:indexPath.row + 1 inSection:0];
     if (indexPath.section == 0 && (indexPath.row == 9 || indexPath.row == 10)) {
         wq_configure_shortcuts_row(cell, c, indexPath.row == 9);
         return cell;
@@ -10630,10 +10605,6 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 0 && indexPath.row == 7) {
-        [self.navigationController pushViewController:wq_theme_settings_controller() animated:YES];
-        return;
-    }
     if (indexPath.section == 0) return;
     if (indexPath.section == 2) {
         __weak typeof(self) weakSelf = self;
@@ -12588,16 +12559,14 @@ static BOOL wq_crashed_last_run_take(void);
     self.window.tintColor = accent ? wq_theme_accent() : nil;
 }
 
-// A .wqtheme or inspector .zip opened with WQ Files (share sheet, Files app).
+// An inspector .zip opened with WQ Files (share sheet, Files app).
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts
 {
     for (UIOpenURLContext *context in contexts) {
         NSURL *url = context.URL;
         if (!url.isFileURL) continue;
         NSString *ext = url.pathExtension.lowercaseString;
-        if ([ext isEqualToString:@"wqtheme"])
-            dispatch_async(dispatch_get_main_queue(), ^{ wq_import_theme_url(wq_top_view_controller(), url); });
-        else if ([ext isEqualToString:@"zip"])   // a custom inspector (#45)
+        if ([ext isEqualToString:@"zip"])   // a custom inspector (#45)
             dispatch_async(dispatch_get_main_queue(), ^{ wq_install_inspector_url(wq_top_view_controller(), url); });
     }
 }
