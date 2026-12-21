@@ -10,18 +10,6 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>WQ Files Theme</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
-			<key>LSHandlerRank</key>
-			<string>Owner</string>
-			<key>LSItemContentTypes</key>
-			<array>
-				<string>cz.kolbi.wqfiles.theme</string>
-			</array>
-		</dict>
-		<dict>
-			<key>CFBundleTypeName</key>
 			<string>ZIP Archive (custom inspector)</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
@@ -172,27 +160,6 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>adbk</string>
-				</array>
-			</dict>
-		</dict>
-	</array>
-	<key>UTExportedTypeDeclarations</key>
-	<array>
-		<dict>
-			<key>UTTypeConformsTo</key>
-			<array>
-				<string>public.json</string>
-				<string>public.data</string>
-			</array>
-			<key>UTTypeDescription</key>
-			<string>WQ Files Theme</string>
-			<key>UTTypeIdentifier</key>
-			<string>cz.kolbi.wqfiles.theme</string>
-			<key>UTTypeTagSpecification</key>
-			<dict>
-				<key>public.filename-extension</key>
-				<array>
-					<string>wqtheme</string>
 				</array>
 			</dict>
 		</dict>
