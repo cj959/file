@@ -670,7 +670,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)find:(BOOL)inside
+- (void)wqSearch:(BOOL)inside
 {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:inside ? @"Search Text" : @"Find Files"
         message:inside ? @"Searches the default branch." : nil preferredStyle:UIAlertControllerStyleAlert];
@@ -715,8 +715,8 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
     };
     NSArray *more = @[
         item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
-        item(@"Find Files", @"magnifyingglass", ^{ [weakSelf find:NO]; }),
-        item(@"Search Text", @"text.magnifyingglass", ^{ [weakSelf find:YES]; }),
+        item(@"Find Files", @"magnifyingglass", ^{ [weakSelf wqSearch:NO]; }),
+        item(@"Search Text", @"text.magnifyingglass", ^{ [weakSelf wqSearch:YES]; }),
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo); })];
     self.navigationItem.rightBarButtonItems = @[
