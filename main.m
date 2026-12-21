@@ -38,6 +38,7 @@
 #import "WQArchive.h"
 #import "WQWebServer.h"
 #import "WQTheme.h"
+#import "WQGitHub.h"
 #import "WQSyntax.h"
 #import "WQMediaStream.h"
 #import "WQInspector.h"
@@ -9183,6 +9184,15 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     [self placeFavorites];
 
     [self buildSystemSection];
+    UIButtonConfiguration *repos = [UIButtonConfiguration grayButtonConfiguration];
+    repos.title = @"My Repos";
+    repos.image = [UIImage systemImageNamed:@"shippingbox"];
+    repos.imagePadding = 8;
+    __weak typeof(self) weakRepos = self;
+    [_contentStack addArrangedSubview:[UIButton buttonWithConfiguration:repos primaryAction:
+        [UIAction actionWithHandler:^(UIAction *__unused a) {
+            [weakRepos presentViewController:wq_github_controller() animated:YES completion:nil];
+        }]]];
     [_contentStack addArrangedSubview:[self buildFooter]];
 
     _contentStack.spacing = 12;
