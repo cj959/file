@@ -1416,7 +1416,7 @@ static NSString *const kWQPlainBackgroundPref = @"WQPlainBackground";
 
 BOOL wq_prism_plain_background(void)
 {
-    return [NSUserDefaults.standardUserDefaults boolForKey:kWQPlainBackgroundPref];
+    return YES;   // minimal look: always the plain background
 }
 
 void wq_set_prism_plain_background(BOOL plain)
