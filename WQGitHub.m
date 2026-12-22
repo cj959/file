@@ -187,7 +187,21 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
     });
 }
 
-// Text viewer and editor. Save commits, unless the file changed on GitHub.
+static void WQGHChoose(UIViewController *from, NSString *title, NSArray<UIAlertAction *> *actions);
+static UIAlertAction *WQGHChoice(NSString *title, void (^run)(void));
+
+// Edits waiting to go in one commit: path -> {sha: the version edited, text}.
+// Kept in memory only, per repository and branch.
+static NSMutableDictionary *WQGHStaged(NSString *repo, NSString *branch)
+{
+    static NSMutableDictionary *all;
+    if (!all) all = [NSMutableDictionary dictionary];
+    NSString *key = [NSString stringWithFormat:@"%@@%@", repo, branch];
+    if (!all[key]) all[key] = [NSMutableDictionary dictionary];
+    return all[key];
+}
+
+// Text viewer and editor. Save commits or stages; a commit is refused if the file changed on GitHub.
 @interface WQGitHubEditor : UIViewController
 @property (nonatomic, copy) NSString *repo, *branch, *path, *sha;
 @end
@@ -216,6 +230,9 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
     self.title = self.path.lastPathComponent;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(leave)];
+    // A staged file keeps the version it was edited from.
+    NSString *staged = WQGHStaged(self.repo, self.branch)[self.path][@"sha"];
+    if (staged) self.sha = staged;
     if (self.sha) { [self fetch]; return; }
     // Text search only knows the default branch: ask for this branch's file.
     __weak typeof(self) weakSelf = self;
@@ -243,6 +260,8 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
     NSString *string = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
     _text.text = string ?: error ?: @"This is not a text file.";
     if (!string) return;
+    NSString *staged = WQGHStaged(self.repo, self.branch)[self.path][@"text"];
+    if (staged) _text.text = staged;
     _original = [_text.text copy];
     _text.editable = YES;
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
@@ -251,13 +270,26 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
 
 - (void)save
 {
+    [_text resignFirstResponder];
+    WQGHChoose(self, @"Save", @[WQGHChoice(@"Commit Now", ^{ [self commitNow]; }),
+        WQGHChoice(@"Stage for Later", ^{
+            WQGHStaged(self.repo, self.branch)[self.path] = @{@"sha": self.sha, @"text": [self->_text.text copy]};
+            [self.navigationController popViewControllerAnimated:YES];
+        })]);
+}
+
+- (void)commitNow
+{
     NSString *text = [_text.text copy], *path = self.path, *sha = self.sha;
     [_text resignFirstResponder];
     WQGHRun(self, self.repo, self.branch, [@"Update " stringByAppendingString:path], ^NSArray *(NSDictionary *files, NSString **problem) {
         NSDictionary *old = files[path];
         if (![old[@"sha"] isEqualToString:sha]) { *problem = @"This file changed on GitHub. Copy your text and reopen it."; return nil; }
         return @[@{@"path": path, @"mode": old[@"mode"], @"type": @"blob", @"content": text}];
-    }, ^{ [self.navigationController popViewControllerAnimated:YES]; });
+    }, ^{
+        [WQGHStaged(self.repo, self.branch) removeObjectForKey:path];
+        [self.navigationController popViewControllerAnimated:YES];
+    });
 }
 
 - (void)leave
@@ -430,6 +462,52 @@ static void WQGHChoose(UIViewController *from, NSString *title, NSArray<UIAlertA
 static UIAlertAction *WQGHChoice(NSString *title, void (^run)(void))
 {
     return [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) { run(); }];
+}
+
+static void WQGHPrompt(UIViewController *from, NSString *title, NSString *message, NSString *button, void (^done)(NSString *text));
+
+// The staged files of one branch: commit them together, open or unstage one.
+static void WQGHShowStaged(UIViewController *from, NSString *repo, NSString *branch)
+{
+    NSMutableDictionary *staged = WQGHStaged(repo, branch);
+    WQGHPush(from, @"Staged Changes", ^(WQGHRows done) {
+        NSMutableArray *rows = [NSMutableArray array];
+        if (staged.count) [rows addObject:WQGHRow(@"Commit All…", [@"One commit on " stringByAppendingString:branch], ^(UIViewController *list) {
+            WQGHPrompt(list, @"Commit Message", [NSString stringWithFormat:@"%lu file(s)", (unsigned long)staged.count], @"Commit", ^(NSString *message) {
+                NSDictionary *sent = [staged copy];
+                WQGHRun(list, repo, branch, message, ^NSArray *(NSDictionary *files, NSString **problem) {
+                    NSMutableArray *changes = [NSMutableArray array];
+                    for (NSString *path in sent) {
+                        NSDictionary *old = files[path];
+                        if (![old[@"sha"] isEqual:sent[path][@"sha"]]) {
+                            *problem = [NSString stringWithFormat:@"%@ changed on GitHub. Nothing was committed. Copy your text, unstage it and reopen it.", path];
+                            return nil;
+                        }
+                        [changes addObject:@{@"path": path, @"mode": old[@"mode"], @"type": @"blob", @"content": sent[path][@"text"]}];
+                    }
+                    return changes;
+                }, ^{
+                    [staged removeObjectsForKeys:sent.allKeys];
+                    [list.navigationController popViewControllerAnimated:YES];
+                });
+            });
+        })];
+        for (NSString *path in [staged.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+            [rows addObject:WQGHRow(path.lastPathComponent, path, ^(UIViewController *list) {
+                WQGHChoose(list, path, @[WQGHChoice(@"Open", ^{
+                    WQGitHubEditor *editor = [WQGitHubEditor new];
+                    editor.repo = repo;
+                    editor.branch = branch;
+                    editor.path = path;
+                    [list.navigationController pushViewController:editor animated:YES];
+                }), WQGHChoice(@"Unstage (discards the edit)", ^{
+                    [staged removeObjectForKey:path];
+                    [(WQGitHubList *)list load];
+                })]);
+            })];
+        }
+        done(rows, nil);
+    });
 }
 
 // Puts `path` ("" = everything) back as it was in the tree `old`, as a new commit.
@@ -1245,6 +1323,7 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
     };
     NSArray *more = @[
         item(@"Select", @"checkmark.circle", ^{ [weakSelf wqSelect]; }),
+        item(@"Staged Changes", @"tray.full", ^{ WQGHShowStaged(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"Branches", @"arrow.triangle.branch", ^{ [weakSelf wqBranches]; }),
         item(@"Download Repo", @"arrow.down.circle", ^{
             WQGHFetchShare(weakSelf, [NSString stringWithFormat:@"https://api.github.com/repos/%@/zipball/%@", weakSelf.repo,
