@@ -122,6 +122,7 @@ static inline NSString *WQDiffShown(NSDictionary *row)
             [text substringToIndex:2000], (unsigned long)(text.length - 2000)];
     text = [text stringByReplacingOccurrencesOfString:@"\r" withString:@"\u240D"];
     NSUInteger old = [[row objectForKey:@"old"] unsignedIntegerValue], new_ = [[row objectForKey:@"new"] unsignedIntegerValue];
-    return [NSString stringWithFormat:@"%5@ %5@ %@ %@", old ? [NSString stringWithFormat:@"%lu", (unsigned long)old] : @"",
-        new_ ? [NSString stringWithFormat:@"%lu", (unsigned long)new_] : @"", kind, text];
+    // Padded here: Apple ignores a width on %@.
+    return [NSString stringWithFormat:@"%@ %@ %@ %@", old ? [NSString stringWithFormat:@"%5lu", (unsigned long)old] : @"     ",
+        new_ ? [NSString stringWithFormat:@"%5lu", (unsigned long)new_] : @"     ", kind, text];
 }
