@@ -8,6 +8,7 @@
 #import "WQGitHub.h"
 #import "WQPatch.h"
 #import "WQArchive.h"
+#import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -19,18 +20,24 @@ static NSDictionary *WQGHKey(void)
              (__bridge id)kSecAttrService: @"wqfiles.github", (__bridge id)kSecAttrAccount: @"token"};
 }
 
+// Kept in memory too: the Keychain item cannot be read while the screen is locked.
+static NSString *WQGHCachedToken;
+
 static NSString *WQGHToken(void)
 {
+    if (WQGHCachedToken) return WQGHCachedToken;
     NSMutableDictionary *query = [WQGHKey() mutableCopy];
     query[(__bridge id)kSecReturnData] = @YES;
     CFTypeRef result = NULL;
     if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &result) != errSecSuccess) return nil;
-    return [[NSString alloc] initWithData:CFBridgingRelease(result) encoding:NSUTF8StringEncoding];
+    WQGHCachedToken = [[NSString alloc] initWithData:CFBridgingRelease(result) encoding:NSUTF8StringEncoding];
+    return WQGHCachedToken;
 }
 
 // nil or empty removes the token. A failed save keeps the previous one.
 static BOOL WQGHSetToken(NSString *token)
 {
+    WQGHCachedToken = nil;
     if (!token.length) {
         OSStatus gone = SecItemDelete((__bridge CFDictionaryRef)WQGHKey());
         return gone == errSecSuccess || gone == errSecItemNotFound;
@@ -1750,7 +1757,7 @@ static void WQApplyShowChange(UIViewController *from, NSDictionary *ready, NSDic
 }
 
 // Build alerts are local notifications: the app asks GitHub every 15 seconds.
-// iOS pauses that soon after you leave the app; it carries on when you return.
+// Silent audio keeps it asking in the background; closing the app stops it.
 @interface WQBuildAlerts : NSObject <UNUserNotificationCenterDelegate>
 @end
 @implementation WQBuildAlerts
@@ -1772,6 +1779,29 @@ static void WQBuildNotify(NSString *title, NSString *body, NSString *sha)
         [UNNotificationRequest requestWithIdentifier:sha content:content trigger:nil] withCompletionHandler:nil];
 }
 
+// iOS suspends a background app unless it plays audio, so loop silence while
+// a build is watched. It mixes with other audio.
+static AVAudioPlayer *WQBuildSilence;
+static NSUInteger WQBuildWatches;
+
+static void WQBuildStayAwake(void)
+{
+    if (WQBuildSilence.playing) return;
+    if (!WQBuildSilence) {
+        // A WAV header, then one second of zeros: 8 kHz, 16 bit, mono.
+        const uint8_t header[44] = {'R','I','F','F', 0xA4,0x3E,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+            1,0, 1,0, 0x40,0x1F,0,0, 0x80,0x3E,0,0, 2,0, 16,0, 'd','a','t','a', 0x80,0x3E,0,0};
+        NSMutableData *wav = [NSMutableData dataWithBytes:header length:sizeof(header)];
+        [wav increaseLengthBy:16000];
+        WQBuildSilence = [[AVAudioPlayer alloc] initWithData:wav error:NULL];
+        WQBuildSilence.numberOfLoops = -1;
+    }
+    [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback
+        withOptions:AVAudioSessionCategoryOptionMixWithOthers error:NULL];
+    [AVAudioSession.sharedInstance setActive:YES error:NULL];
+    [WQBuildSilence play];
+}
+
 // polls counts requests, not minutes, so time spent paused does not use it up.
 static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, UIBackgroundTaskIdentifier task)
 {
@@ -1789,10 +1819,14 @@ static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, UIBack
         }
         // About 3 minutes with no run at all, or about an hour in total.
         BOOL none = runs && !runs.count && polls >= 12;
+        if (over || none || polls >= 240) {
+            if (--WQBuildWatches == 0) { [WQBuildSilence stop]; WQBuildSilence = nil; }
+        }
         if (over) WQBuildNotify(@"Build finished", [results componentsJoinedByString:@", "], sha);
         else if (none) WQBuildNotify(@"No build started", repo, sha);
         else if (polls >= 240) WQBuildNotify(@"Stopped watching the build", repo, sha);
         else {
+            WQBuildStayAwake();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 WQBuildWatch(repo, sha, polls + 1, task);
             });
@@ -1818,6 +1852,8 @@ static void WQBuildOffer(UIViewController *from, NSString *repo, NSString *sha)
                 task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"WQ build alert" expirationHandler:^{
                     [UIApplication.sharedApplication endBackgroundTask:task];
                 }];
+                WQBuildWatches++;
+                WQBuildStayAwake();
                 WQBuildWatch(repo, sha, 0, task);
             });
         }];
