@@ -1,7 +1,12 @@
 // Relay between the phone (long-polls) and a client (sends commands). KEY is a Worker secret.
 export default {
   async fetch(req, env) {
-    if (!env.KEY || req.headers.get("Authorization") !== `Bearer ${env.KEY}`)
+    // KEY is the phone's. ASK_KEY can only send commands and read their answers.
+    const sent = req.headers.get("Authorization");
+    const phone = env.KEY && sent === `Bearer ${env.KEY}`;
+    const asker = env.ASK_KEY && sent === `Bearer ${env.ASK_KEY}`;
+    const path = new URL(req.url).pathname;
+    if (!phone && !(asker && ["/cmd", "/fetch", "/status"].includes(path)))
       return new Response("no", { status: 401 });
     return env.ROOM.get(env.ROOM.idFromName("main")).fetch(req);
   },
