@@ -323,8 +323,9 @@ static NSMutableDictionary *WQGHStaged(NSString *repo, NSString *branch)
 
 @end
 
-// The window My Repos and the share sheet open in. Swiping it down closes it,
-// except while a change is being written or an editor has unsaved text.
+// The window My Repos and the share sheet open in. Swiping it down goes back one
+// page, and closes it from the first page. It does neither while a change is
+// being written, and asks first in an editor with unsaved text.
 @interface WQGitHubWindow : UINavigationController <UIAdaptivePresentationControllerDelegate>
 @end
 
@@ -351,16 +352,20 @@ static NSMutableDictionary *WQGHStaged(NSString *repo, NSString *branch)
 
 - (BOOL)presentationControllerShouldDismiss:(UIPresentationController *)presentationController
 {
-    return !self.wq_isWriting && !self.wq_unsavedEditor;
+    return self.viewControllers.count <= 1 && !self.wq_isWriting && !self.wq_unsavedEditor;
 }
 
-// A refused swipe over unsaved text asks, the same as Close does.
+// A refused swipe goes back; over unsaved text it asks, the same as Close does.
 - (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)presentationController
 {
+    if (self.wq_isWriting || self.presentedViewController || self.transitionCoordinator) return;
     WQGitHubEditor *editor = self.wq_unsavedEditor;
-    if (self.wq_isWriting || !editor || self.presentedViewController) return;
-    [self popToViewController:editor animated:NO];
-    [editor leave];
+    if (editor) {
+        [self popToViewController:editor animated:NO];
+        [editor leave];
+    } else if (self.viewControllers.count > 1) {
+        [self popViewControllerAnimated:YES];
+    }
 }
 
 @end
