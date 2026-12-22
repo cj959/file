@@ -704,7 +704,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 }
 
 // repo == nil lists repositories; otherwise the folder `path` of repo.
-static void WQApplyOpenPatch(UIViewController *from, NSURL *url);
+static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branch);
 
 @interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate, UISearchResultsUpdating>
 @property (nonatomic, copy) NSString *repo, *path, *branch;
@@ -731,13 +731,6 @@ static void WQApplyOpenPatch(UIViewController *from, NSURL *url);
             return [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *__unused a) { run(); }];
         };
         NSArray *add = @[
-            item(@"Paste a Patch", ^{
-                NSString *patch = UIPasteboard.generalPasteboard.string;
-                NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"pasted.patch"]];
-                if (patch.length && [patch writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:NULL])
-                    WQApplyOpenPatch(weakSelf, file);
-                else WQGHTell(weakSelf, @"There is no text on the clipboard.");
-            }),
             item(@"New Private Repo", ^{ [weakSelf wqNewRepo:YES]; }),
             item(@"New Public Repo", ^{ [weakSelf wqNewRepo:NO]; }),
             item(@"Fork a Repo", ^{
@@ -748,6 +741,8 @@ static void WQApplyOpenPatch(UIViewController *from, NSURL *url);
             })];
         self.navigationItem.rightBarButtonItems = @[
             [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] menu:[UIMenu menuWithChildren:add]],
+            [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"doc.on.clipboard"] style:UIBarButtonItemStylePlain
+                target:self action:@selector(wqPaste)],
             [[UIBarButtonItem alloc] initWithTitle:@"Token" style:UIBarButtonItemStylePlain target:self action:@selector(askToken)]];
     }
     self.refreshControl = [UIRefreshControl new];
@@ -778,6 +773,9 @@ static void WQApplyOpenPatch(UIViewController *from, NSURL *url);
 }
 
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+// In a repo the patch goes to the branch on screen; in My Repos you pick one.
+- (void)wqPaste { WQApplyPaste(self, self.repo, self.branch); }
 
 - (void)show:(NSArray *)items status:(NSString *)status
 {
@@ -1227,7 +1225,9 @@ static void WQApplyOpenPatch(UIViewController *from, NSURL *url);
         item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo, weakSelf.branch); })];
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] menu:[UIMenu menuWithChildren:@[file, folder, upload]]],
-        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:more]]];
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:more]],
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"doc.on.clipboard"] style:UIBarButtonItemStylePlain
+            target:self action:@selector(wqPaste)]];
 }
 
 // Uploads the blobs one by one, then commits them all together. An existing
@@ -1816,6 +1816,22 @@ static void WQApplyOpenPatch(UIViewController *from, NSURL *url)
     NSString *name = url.lastPathComponent;
     WQApplyPickRepo(from, @"Apply Patch To", ^(UIViewController *list, NSString *repo, NSString *branch) {
         WQApplyReview(list, repo, branch, name, WQApplyPatch(files));
+    });
+}
+
+static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branch)
+{
+    NSString *patch = UIPasteboard.generalPasteboard.string;
+    if (!patch.length) { WQGHTell(from, @"There is no text on the clipboard."); return; }
+    // Copying often drops the last line break, which a patch needs.
+    if (![patch hasSuffix:@"\n"]) patch = [patch stringByAppendingString:@"\n"];
+    NSString *problem = nil;
+    NSArray *files = WQPatchParse(patch, &problem);
+    if (files.count > WQApplyMaxPatchFiles) { files = nil; problem = @"The patch changes more than 1000 files."; }
+    if (!files) { WQGHTell(from, problem); return; }
+    if (repo) { WQApplyReview(from, repo, branch, @"pasted patch", WQApplyPatch(files)); return; }
+    WQApplyPickRepo(from, @"Apply Patch To", ^(UIViewController *list, NSString *picked, NSString *on) {
+        WQApplyReview(list, picked, on, @"pasted patch", WQApplyPatch(files));
     });
 }
 
