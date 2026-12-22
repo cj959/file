@@ -40,6 +40,10 @@ int main(void)
         assert(files.count == 2);
         assert([[[files objectAtIndex:0] objectForKey:@"new"] isEqualToString:@"n"]);
         assert(![[files objectAtIndex:1] objectForKey:@"old"]);
+        NSDictionary *paths = WQImportPaths([NSArray arrayWithObjects:@"top/a", @"top/.git/x", @"top/.env", @"top/d/b", nil]);
+        assert(paths.count == 2 && [[paths objectForKey:@"d/b"] isEqualToString:@"top/d/b"]);
+        assert([WQImportPaths([NSArray arrayWithObjects:@".github/w.yml", nil]) objectForKey:@".github/w.yml"]);
+        assert([WQImportPaths([NSArray arrayWithObjects:@"a/x", @"b", nil]) objectForKey:@"a/x"]);
         puts("WQPatchTests: PASS");
     }
     return 0;

@@ -12545,17 +12545,16 @@ static BOOL wq_crashed_last_run_take(void);
     self.window.tintColor = accent ? wq_theme_accent() : nil;
 }
 
-// An inspector .zip or a patch opened with WQ Files (share sheet, Files app).
+// A file opened with WQ Files (share sheet, Files app): a patch, a ZIP
+// (repository or custom inspector, #45) or any file to add to a repository.
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts
 {
     for (UIOpenURLContext *context in contexts) {
         NSURL *url = context.URL;
         if (!url.isFileURL) continue;
-        NSString *ext = url.pathExtension.lowercaseString;
-        if ([ext isEqualToString:@"zip"])   // a custom inspector (#45)
-            dispatch_async(dispatch_get_main_queue(), ^{ wq_install_inspector_url(wq_top_view_controller(), url); });
-        else if ([ext isEqualToString:@"patch"] || [ext isEqualToString:@"diff"])
-            dispatch_async(dispatch_get_main_queue(), ^{ wq_github_open_patch(wq_top_view_controller(), url); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            wq_github_open_shared(wq_top_view_controller(), url, ^{ wq_install_inspector_url(wq_top_view_controller(), url); });
+        });
     }
 }
 

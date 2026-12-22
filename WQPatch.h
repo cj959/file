@@ -227,3 +227,29 @@ static inline NSString *WQPatchApply(NSString *text, NSDictionary *file, NSStrin
     NSString *joined = [lines componentsJoinedByString:@"\n"];
     return open ? joined : [joined stringByAppendingString:@"\n"];
 }
+
+// Where each file of a ZIP goes: one folder wrapping everything is dropped, and
+// repository internals and likely secrets are left out. path -> name in the ZIP.
+static inline NSDictionary *WQImportPaths(NSArray *names)
+{
+    NSString *wrap = nil;
+    BOOL wrapped = names.count > 0;
+    for (NSString *name in names) {
+        NSRange slash = [name rangeOfString:@"/"];
+        NSString *top = slash.location == NSNotFound ? nil : [name substringToIndex:slash.location + 1];
+        if (!top || (wrap && ![wrap isEqualToString:top])) { wrapped = NO; break; }
+        wrap = top;
+    }
+    // .github is part of the repository, not a wrapper.
+    if ([wrap isEqualToString:@".github/"]) wrapped = NO;
+    NSMutableDictionary *paths = [NSMutableDictionary dictionary];
+    for (NSString *name in names) {
+        NSString *path = wrapped ? [name substringFromIndex:wrap.length] : name;
+        BOOL skip = !WQPatchGoodPath(path);
+        for (NSString *part in [path componentsSeparatedByString:@"/"])
+            if ([part isEqualToString:@".DS_Store"] || [part isEqualToString:@"__MACOSX"]
+                || WQPatchStarts(part, @".env") || WQPatchStarts(part, @".ghp")) skip = YES;
+        if (!skip) [paths setObject:name forKey:path];
+    }
+    return paths;
+}

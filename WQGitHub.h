@@ -9,5 +9,6 @@
 
 // A navigation controller to present: sign in, repositories, folders, files.
 UIViewController *_Nonnull wq_github_controller(void);
-// Shows what a .patch or .diff file would change and offers to commit it.
-void wq_github_open_patch(UIViewController *_Nullable from, NSURL *_Nonnull url);
+// A file shared to the app: shows what a patch, ZIP or file would change in a
+// repository and offers to commit it. A ZIP can be an inspector instead.
+void wq_github_open_shared(UIViewController *_Nullable from, NSURL *_Nonnull url, void (^_Nonnull inspector)(void));
