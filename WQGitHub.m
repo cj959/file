@@ -645,13 +645,17 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 }
 
 // repo == nil lists repositories; otherwise the folder `path` of repo.
-@interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate>
+@interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate, UISearchResultsUpdating>
 @property (nonatomic, copy) NSString *repo, *path, *branch;
 @end
 
 @implementation WQGitHubController {
     NSArray<NSDictionary *> *_items;
     NSString *_status;
+    // _items is what the table shows: the folder, or the matches while typing.
+    NSArray<NSDictionary *> *_folder, *_tree;
+    NSString *_folderStatus;
+    BOOL _treeLoading, _treeCut;
 }
 
 - (void)viewDidLoad
@@ -684,11 +688,16 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
         [self addMenu];
         UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
         search.searchBar.delegate = self;
+        search.searchResultsUpdater = self;
+        search.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        search.searchBar.autocorrectionType = UITextAutocorrectionTypeNo;
         search.searchBar.placeholder = @"Search this repo";
         search.searchBar.scopeButtonTitles = @[@"Files", @"Text"];
         search.obscuresBackgroundDuringPresentation = NO;
         search.hidesNavigationBarDuringPresentation = NO;
         self.navigationItem.searchController = search;
+        // Keep it at the top: iOS 26 may otherwise move it to the bottom.
+        if (@available(iOS 16.0, *)) self.navigationItem.preferredSearchBarPlacement = UINavigationItemSearchBarPlacementStacked;
         self.navigationItem.hidesSearchBarWhenScrolling = NO;
         self.definesPresentationContext = YES;
     }
@@ -704,10 +713,77 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 
 - (void)show:(NSArray *)items status:(NSString *)status
 {
-    _items = items;
-    _status = status;
+    _folder = items;
+    _folderStatus = status;
     [self.refreshControl endRefreshing];
+    [self wqFilter];
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)__unused controller
+{
+    [self wqFilter];
+}
+
+// Lists every file and folder in the repo whose path has all the typed words.
+- (void)wqFilter
+{
+    UISearchBar *bar = self.navigationItem.searchController.searchBar;
+    NSMutableArray<NSString *> *words = [[bar.text componentsSeparatedByString:@" "] mutableCopy];
+    [words removeObject:@""];
+    if (!words.count || bar.selectedScopeButtonIndex != 0) {
+        _items = _folder;
+        _status = _folderStatus;
+    } else if (!_tree) {
+        _items = @[];
+        _status = @"Searching…";
+        [self wqLoadTree];
+    } else {
+        NSMutableArray *named = [NSMutableArray array], *others = [NSMutableArray array];
+        for (NSDictionary *item in _tree) {
+            BOOL all = YES, inName = YES;
+            for (NSString *word in words) {
+                if (![item[@"path"] localizedCaseInsensitiveContainsString:word]) all = NO;
+                if (![item[@"name"] localizedCaseInsensitiveContainsString:word]) inName = NO;
+            }
+            if (all) [inName ? named : others addObject:item];
+        }
+        [named addObjectsFromArray:others];
+        BOOL many = named.count > 200;
+        _items = many ? [named subarrayWithRange:NSMakeRange(0, 200)] : named;
+        _status = many ? @"Showing the first 200. Keep typing." : _treeCut ? @"This repo is too big to list fully."
+            : named.count ? nil : @"No matching files.";
+    }
     [self.tableView reloadData];
+}
+
+// The whole branch in one request, kept until the folder is reloaded.
+- (void)wqLoadTree
+{
+    if (_treeLoading) return;
+    _treeLoading = YES;
+    __weak typeof(self) weakSelf = self;
+    NSString *address = [NSString stringWithFormat:@"/repos/%@/git/trees/%@?recursive=1", self.repo, WQGHQuery(self.branch)];
+    WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *error) {
+        typeof(self) list = weakSelf;
+        if (!list) return;
+        list->_treeLoading = NO;
+        if (![json isKindOfClass:NSDictionary.class] || ![json[@"tree"] isKindOfClass:NSArray.class]) {
+            list->_status = error ?: @"Unexpected answer.";
+            [list.tableView reloadData];
+            return;
+        }
+        NSMutableArray *found = [NSMutableArray array];
+        for (NSDictionary *entry in json[@"tree"]) {
+            BOOL folder = [entry[@"type"] isEqualToString:@"tree"];
+            if (!folder && ![entry[@"type"] isEqualToString:@"blob"]) continue;
+            NSString *path = entry[@"path"];
+            [found addObject:@{@"name": path.lastPathComponent, @"path": path, @"where": path,
+                @"type": folder ? @"dir" : @"file", @"sha": entry[@"sha"], @"size": entry[@"size"] ?: @0}];
+        }
+        list->_tree = found;
+        list->_treeCut = [json[@"truncated"] boolValue];
+        [list wqFilter];
+    });
 }
 
 - (NSString *)apiPath
@@ -720,6 +796,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 
 - (void)load
 {
+    _tree = nil;
     if (!WQGHToken()) { [self show:@[] status:@"Tap Token to sign in."]; return; }
     [self show:@[] status:@"Loading…"];
     __weak typeof(self) weakSelf = self;
@@ -768,6 +845,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
     content.text = self.repo ? item[@"name"] : item[@"full_name"];
     NSString *symbol = !self.repo ? @"shippingbox" : [item[@"type"] isEqualToString:@"dir"] ? @"folder" : @"doc";
     content.image = [UIImage systemImageNamed:symbol];
+    content.secondaryText = item[@"where"];
     cell.contentConfiguration = content;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
@@ -827,6 +905,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 - (void)searchBar:(UISearchBar *)searchBar selectedScopeButtonIndexDidChange:(NSInteger)scope
 {
     searchBar.placeholder = scope == 1 ? @"Search text (default branch only)" : @"Search this repo";
+    [self wqFilter];
 }
 
 // Scope 0 = file names (current branch), scope 1 = code search (default branch only).
@@ -834,9 +913,10 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 {
     NSString *words = [searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!words.length) return;
-    BOOL inside = searchBar.selectedScopeButtonIndex == 1;
+    // File names are already listed as you type; text search needs the button.
+    if (searchBar.selectedScopeButtonIndex == 0) { [searchBar resignFirstResponder]; return; }
     self.navigationItem.searchController.active = NO;
-    WQGHFind(self, self.repo, self.branch, words, inside);
+    WQGHFind(self, self.repo, self.branch, words, YES);
 }
 
 - (void)wqRepo:(NSString *)method path:(NSString *)path body:(NSDictionary *)body done:(NSString *)message
