@@ -32,6 +32,7 @@ export class Room {
     if (path === "/status") return json({ phoneSecondsAgo: this.phone ? (Date.now() - this.phone) / 1000 : null });
     if (path === "/fetch") { const id = url.searchParams.get("id"); const result = this.results.get(id) ?? null; this.results.delete(id); return json({ id, result }); }
     if (path === "/cmd" && req.method === "POST") {
+      if (this.queue.length >= 50) return new Response("busy", { status: 429 });
       const id = crypto.randomUUID();
       const done = this.wait(f => this.waiting.set(id, f));
       this.queue.push({ ...(await req.json()), id });
