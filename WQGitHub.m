@@ -7,6 +7,7 @@
 
 #import "WQGitHub.h"
 #import "WQPatch.h"
+#import "WQReport.h"
 #import "WQArchive.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -1622,6 +1623,34 @@ static BOOL WQPatchFree(NSDictionary *job, NSString *path)
     return YES;
 }
 
+static void WQCopyForClaude(UIViewController *from, NSString *text)
+{
+    UIPasteboard.generalPasteboard.string = text;
+    BOOL copied = [UIPasteboard.generalPasteboard.string isEqualToString:text];
+    WQGHTell(from, copied ? @"Copied. Paste it into Claude." : @"Could not copy to the clipboard.");
+}
+
+// An alert for a refused patch, with its details ready to copy.
+static void WQGHRefused(UIViewController *from, NSString *reason, NSString *report)
+{
+    WQGHChoose(from, reason, @[WQGHChoice(@"Copy Details for Claude", ^{ WQCopyForClaude(from, report); })]);
+}
+
+// The first change block that fails, against the file as it is now.
+static NSString *WQPatchFailedContext(NSString *path, NSString *text, NSDictionary *file)
+{
+    NSArray *hunks = file[@"hunks"];
+    for (NSUInteger n = 1; n <= hunks.count; n++) {
+        NSMutableDictionary *part = [file mutableCopy];
+        part[@"hunks"] = [hunks subarrayWithRange:NSMakeRange(0, n)];
+        NSString *ignored = nil;
+        if (WQPatchApply(text, part, &ignored)) continue;
+        NSDictionary *bad = hunks[n - 1];
+        return WQReportContext(path, WQPatchLines(text), bad[@"old"], [bad[@"start"] integerValue]);
+    }
+    return @"";
+}
+
 static void WQPatchStore(NSDictionary *job, NSUInteger index, NSDictionary *source, NSString *text, void (^done)(NSString *))
 {
     NSDictionary *file = job[@"files"][index];
@@ -1629,7 +1658,11 @@ static void WQPatchStore(NSDictionary *job, NSUInteger index, NSDictionary *sour
     if ([file[@"hunks"] count]) {
         NSString *problem = nil;
         out = WQPatchApply(text ?: @"", file, &problem);
-        if (!out) { done([NSString stringWithFormat:@"%@: %@", old ?: fresh, problem]); return; }
+        if (!out) {
+            done([NSString stringWithFormat:@"%@: %@\x1E%@", old ?: fresh, problem,
+                WQPatchFailedContext(old ?: fresh, text ?: @"", file)]);
+            return;
+        }
         if (!fresh && out.length) { done([old stringByAppendingString:@": the file has more in it than the patch deletes."]); return; }
     }
     if (old && ![old isEqualToString:fresh]) ((NSMutableDictionary *)job[@"result"])[old] = NSNull.null;
@@ -1734,7 +1767,7 @@ static void WQApplyPrepare(NSString *repo, NSString *branch, WQApplyMake make, v
                 for (NSDictionary *entry in tree[@"tree"])
                     if (![entry[@"type"] isEqualToString:@"tree"]) existing[entry[@"path"]] = entry;
                 make(repo, existing, ^(NSArray *changes, NSString *problem) {
-                    if (problem || !changes.count) { done(nil, problem ?: @"Nothing to change. The branch already has this."); return; }
+                    if (problem || !changes.count) { done(@{@"parent": parent}, problem ?: @"Nothing to change. The branch already has this."); return; }
                     done(@{@"git": git, @"repo": repo, @"branch": branch, @"parent": parent, @"base": base,
                         @"changes": changes, @"existing": existing}, nil);
                 });
@@ -1868,6 +1901,8 @@ static void WQApplyCommit(NSDictionary *ready, NSString *message, NSString *fres
     });
 }
 
+static void WQBuildShowErrors(NSString *repo, NSNumber *run, NSUInteger tries);
+
 static void WQBuildShareLog(UIViewController *from, NSString *repo, NSDictionary *run)
 {
     NSString *api = [@"/repos/" stringByAppendingString:repo];
@@ -1898,6 +1933,8 @@ static void WQBuildResult(UIViewController *from, NSString *repo, NSString *bran
                     failed ? @"Tap to share the log" : @"Pull to refresh", ^(UIViewController *list) {
                     if (failed) WQBuildShareLog(list, repo, run);
                 })];
+                if (failed) [rows addObject:WQGHRow([NSString stringWithFormat:@"Errors: %@", run[@"name"]], @"See them and copy for Claude",
+                    ^(UIViewController *__unused list) { WQBuildShowErrors(repo, run[@"id"], 0); })];
             }
             [rows addObject:WQGHRow(@"Start build.yml", [@"On " stringByAppendingString:branch], ^(UIViewController *list) {
                 WQGHSend(@"POST", [api stringByAppendingString:@"/actions/workflows/build.yml/dispatches"], @{@"ref": branch}, YES,
@@ -1964,6 +2001,32 @@ static NSString *WQBuildErrorLines(NSString *log)
     return [out componentsJoinedByString:@"\n"];
 }
 
+// Asks for the run and its commit; whatever GitHub does not give is labelled missing.
+static void WQBuildCopy(UIViewController *from, NSString *repo, NSNumber *run, NSDictionary *job, NSString *errors)
+{
+    NSString *api = [@"/repos/" stringByAppendingString:repo];
+    NSMutableDictionary *info = [@{@"repo": repo} mutableCopy];
+    info[@"job"] = job[@"name"];
+    info[@"errors"] = errors;
+    for (NSDictionary *step in job[@"steps"])
+        if (!info[@"step"] && [step[@"conclusion"] isEqual:@"failure"]) info[@"step"] = step[@"name"];
+    WQGHSend(@"GET", [NSString stringWithFormat:@"%@/actions/runs/%@", api, run], nil, NO, ^(id got, NSString *__unused e1) {
+        NSDictionary *about = [got isKindOfClass:NSDictionary.class] ? got : @{};
+        info[@"branch"] = about[@"head_branch"];
+        info[@"commit"] = about[@"head_sha"];
+        info[@"run"] = about[@"run_number"];
+        NSString *sha = WQGHText(about[@"head_sha"]);
+        if (!sha.length) { WQCopyForClaude(from, WQReportBuild(info)); return; }
+        WQGHSend(@"GET", [NSString stringWithFormat:@"%@/commits/%@", api, sha], nil, NO, ^(id commit, NSString *__unused e2) {
+            NSMutableArray *files = [NSMutableArray array];
+            for (NSDictionary *file in [commit isKindOfClass:NSDictionary.class] ? commit[@"files"] : @[])
+                [files addObject:[NSString stringWithFormat:@"%@ %@", file[@"status"], file[@"filename"]]];
+            info[@"files"] = files;
+            WQCopyForClaude(from, WQReportBuild(info));
+        });
+    });
+}
+
 // Opens the errors of a failed run over whatever is on screen.
 static void WQBuildShowErrors(NSString *repo, NSNumber *run, NSUInteger tries)
 {
@@ -2007,10 +2070,16 @@ static void WQBuildShowErrors(NSString *repo, NSNumber *run, NSUInteger tries)
         NSString *address = [NSString stringWithFormat:@"https://api.github.com%@/actions/jobs/%@/logs", api, bad[@"id"]];
         WQGHDownload(address, @"application/vnd.github+json", @"build-log.txt", ^(NSURL *file, NSString *failed) {
             NSString *log = file ? [NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:NULL] : nil;
-            text.text = log ? WQBuildErrorLines(log) : failed ?: @"The log could not be read.";
+            NSString *errors = log ? WQBuildErrorLines(log) : nil;
+            text.text = errors ?: failed ?: @"The log could not be read.";
+            UIBarButtonItem *copy = [[UIBarButtonItem alloc] initWithPrimaryAction:
+                [UIAction actionWithTitle:@"Copy for Claude" image:nil identifier:nil handler:^(UIAction *__unused a) {
+                    if (weakPage) WQBuildCopy(weakPage, repo, run, bad, errors);
+                }]];
+            weakPage.navigationItem.rightBarButtonItems = @[copy];
             if (!file) return;
-            weakPage.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithPrimaryAction:
-                [UIAction actionWithTitle:@"Full Log" image:nil identifier:nil handler:^(UIAction *__unused a) { if (weakPage) WQGHShare(weakPage, file); }]];
+            weakPage.navigationItem.rightBarButtonItems = @[copy, [[UIBarButtonItem alloc] initWithPrimaryAction:
+                [UIAction actionWithTitle:@"Full Log" image:nil identifier:nil handler:^(UIAction *__unused a) { if (weakPage) WQGHShare(weakPage, file); }]]];
         });
     });
 }
@@ -2156,7 +2225,8 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
     WQApplyCommit(ready, [@"Apply " stringByAppendingString:name], fresh, ^(NSString *sha, NSString *error) {
         list.view.userInteractionEnabled = YES;
         [state removeObjectForKey:@"busy"];
-        if (error) WQGHTell(list, error);
+        if (error) WQGHRefused(list, error,
+            WQReportRejected(ready[@"repo"], fresh ?: ready[@"branch"], ready[@"parent"], name, error, nil));
         else {
             state[@"sha"] = sha;
             state[@"branch"] = fresh ?: ready[@"branch"];
@@ -2180,8 +2250,15 @@ static void WQApplyReview(UIViewController *from, NSString *repo, NSString *bran
         }
         WQApplyPrepare(repo, branch, make, ^(NSDictionary *ready, NSString *problem) {
             NSMutableArray *rows = [NSMutableArray array];
-            if (problem) [rows addObject:WQGHRow(@"Cannot Apply", problem, ^(UIViewController *list) { WQGHTell(list, problem); })];
-            if (!ready) { done(rows, nil); return; }
+            if (problem) {
+                NSArray *parts = [problem componentsSeparatedByString:@"\x1E"];
+                NSString *reason = parts.firstObject, *report = WQReportRejected(repo, branch, ready[@"parent"], name,
+                    reason, parts.count > 1 ? parts[1] : nil);
+                [rows addObject:WQGHRow(@"Cannot Apply", reason, ^(UIViewController *list) { WQGHRefused(list, reason, report); })];
+                [rows addObject:WQGHRow(@"Copy Details for Claude", @"The reason and the file as it is now",
+                    ^(UIViewController *list) { WQCopyForClaude(list, report); })];
+            }
+            if (!ready[@"changes"]) { done(rows, nil); return; }
             [rows addObject:WQGHRow(@"Apply on a New Branch", [@"Leaves this branch alone: " stringByAppendingString:branch], ^(UIViewController *list) {
                 WQGHPrompt(list, @"New Branch", repo, @"Apply", ^(NSString *text) {
                     if (WQPatchGoodPath(text) && [text rangeOfCharacterFromSet:
@@ -2258,8 +2335,8 @@ static void WQApplyOpenPatch(UIViewController *from, NSURL *url)
     NSString *problem = @"The patch could not be read, is over 100 MB or is not text.";
     NSArray *files = patch ? WQPatchParse(patch, &problem) : nil;
     if (files.count > WQApplyMaxPatchFiles) { files = nil; problem = @"The patch changes more than 1000 files."; }
-    if (!files) { WQGHTell(from, problem); return; }
     NSString *name = url.lastPathComponent;
+    if (!files) { WQGHRefused(from, problem, WQReportRejected(nil, nil, nil, name, problem, nil)); return; }
     WQApplyPickRepo(from, @"Apply Patch To", ^(UIViewController *list, NSString *repo, NSString *branch) {
         WQApplyReview(list, repo, branch, name, WQApplyPatch(files));
     });
@@ -2274,7 +2351,7 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
     NSString *problem = nil;
     NSArray *files = WQPatchParse(patch, &problem);
     if (files.count > WQApplyMaxPatchFiles) { files = nil; problem = @"The patch changes more than 1000 files."; }
-    if (!files) { WQGHTell(from, problem); return; }
+    if (!files) { WQGHRefused(from, problem, WQReportRejected(repo, branch, nil, @"pasted patch", problem, nil)); return; }
     if (repo) { WQApplyReview(from, repo, branch, @"pasted patch", WQApplyPatch(files)); return; }
     WQApplyPickRepo(from, @"Apply Patch To", ^(UIViewController *list, NSString *picked, NSString *on) {
         WQApplyReview(list, picked, on, @"pasted patch", WQApplyPatch(files));
