@@ -9,6 +9,7 @@
 #import "WQPatch.h"
 #import "WQReport.h"
 #import "WQDiff.h"
+#import "WQMerge.h"
 #import "WQArchive.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -2426,10 +2427,57 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
         else {
             state[@"sha"] = sha;
             state[@"branch"] = fresh ?: ready[@"branch"];
+            if (fresh) {
+                state[@"base"] = ready[@"branch"];
+                for (NSDictionary *change in ready[@"changes"])
+                    if ([[change[@"path"] lowercaseString] hasPrefix:@".github/"]) state[@"workflows"] = @YES;
+            }
         }
         [(WQGitHubList *)list load];
-        if (!error) WQBuildOffer(list, ready[@"repo"], sha);
+        if (error) return;
+        if (!fresh) { WQBuildOffer(list, ready[@"repo"], sha); return; }
+        // build.yml only starts by itself on main, so a new branch needs asking.
+        WQGHSend(@"POST", [NSString stringWithFormat:@"/repos/%@/actions/workflows/build.yml/dispatches", ready[@"repo"]],
+            @{@"ref": fresh}, YES, ^(id __unused r, NSString *failed) {
+            if (failed) WQGHTell(list, [@"Committed, but the build did not start, so merge is not offered. " stringByAppendingString:failed]);
+            else WQBuildOffer(list, ready[@"repo"], sha);
+        });
     });
+}
+
+static void WQApplyChecks(NSString *repo, NSString *sha, void (^done)(NSString *blocked))
+{
+    WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/actions/runs?head_sha=%@&per_page=100", repo, sha], nil, NO,
+        ^(id json, NSString *error) { done(error ?: WQMergeBlocked(json, sha)); });
+}
+
+// Moves the base branch to exactly the commit that was built. GitHub refuses
+// (no force) if the base has moved on, so nothing untested gets in.
+static void WQApplyMerge(UIViewController *list, NSString *repo, NSMutableDictionary *state)
+{
+    NSString *sha = state[@"sha"], *base = state[@"base"];
+    NSString *ask = [NSString stringWithFormat:@"Merge %@ into %@?%@", state[@"branch"], base,
+        state[@"workflows"] ? @" This change edits .github, so check what the build really ran." : @""];
+    WQGHChoose(list, ask, @[WQGHChoice(@"Merge", ^{
+        list.view.userInteractionEnabled = NO;
+        // The runs may have changed since the row was shown.
+        WQApplyChecks(repo, sha, ^(NSString *blocked) {
+            if (blocked) {
+                list.view.userInteractionEnabled = YES;
+                WQGHTell(list, blocked);
+                [(WQGitHubList *)list load];
+                return;
+            }
+            WQGHSend(@"PATCH", [NSString stringWithFormat:@"/repos/%@/git/refs/heads/%@", repo, WQGHEscape(base)],
+                @{@"sha": sha, @"force": @NO}, NO, ^(id __unused r, NSString *error) {
+                list.view.userInteractionEnabled = YES;
+                if (error) WQGHTell(list, [NSString stringWithFormat:
+                    @"Not merged. %@ may have new commits or be protected. %@", base, error]);
+                else state[@"merged"] = @YES;
+                [(WQGitHubList *)list load];
+            });
+        });
+    })]);
 }
 
 static void WQApplyReview(UIViewController *from, NSString *repo, NSString *branch, NSString *name, WQApplyMake make)
@@ -2438,10 +2486,26 @@ static void WQApplyReview(UIViewController *from, NSString *repo, NSString *bran
     WQGHPush(from, @"Review", ^(WQGHRows done) {
         NSString *sha = state[@"sha"], *target = state[@"branch"];
         if (sha) {
-            done(@[WQGHRow(@"Committed", [NSString stringWithFormat:@"%@@%@", repo, target], ^(UIViewController *__unused list) {}),
+            NSArray *rows = @[WQGHRow(@"Committed", [NSString stringWithFormat:@"%@@%@", repo, target], ^(UIViewController *__unused list) {}),
                 WQGHRow(@"Build Result", @"Check it, start it or share the log", ^(UIViewController *list) {
                     WQBuildResult(list, repo, target, sha);
-                })], nil);
+                })];
+            NSString *base = state[@"base"];
+            if (!base) { done(rows, nil); return; }
+            if (state[@"merged"]) {
+                done([rows arrayByAddingObject:WQGHRow(@"Merged", [@"Into " stringByAppendingString:base],
+                    ^(UIViewController *__unused list) {})], nil);
+                return;
+            }
+            WQApplyChecks(repo, sha, ^(NSString *blocked) {
+                done([rows arrayByAddingObject:blocked
+                    ? WQGHRow(@"Cannot Merge Yet", [blocked stringByAppendingString:@" Pull to refresh."], ^(UIViewController *list) {
+                        WQGHTell(list, blocked);
+                    })
+                    : WQGHRow([@"Merge into " stringByAppendingString:base], @"The build passed", ^(UIViewController *list) {
+                        WQApplyMerge(list, repo, state);
+                    })], nil);
+            });
             return;
         }
         WQApplyPrepare(repo, branch, make, ^(NSDictionary *ready, NSString *problem) {

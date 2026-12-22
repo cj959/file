@@ -17,6 +17,10 @@ Check an item only after its acceptance criteria are implemented, tested and ver
   - Limits: a rename shows as one deleted and one new file; non-text and files over 5 MB are not shown line by line; at most 5000 diff rows.
   - Remaining: macOS test suite and iOS build (the screen itself has not been compiled), then check on a device.
 - [ ] **4. Apply, build, and offer merge.** New branch, build and tests, merge offered only after success. Never auto-merge a failed or unverified build.
+  - Done: applying on a new branch starts `build.yml`; Review offers merge only when it passed for that exact commit. Merge is a fast-forward to it, refused if the base moved.
+  - Verified: merge rule tests in `WQReportTests` on Linux (GNUstep).
+  - Limits: the offer is lost if Review is closed; repositories without `.github/workflows/build.yml` are never offered a merge.
+  - Remaining: macOS test suite and iOS build (the screen has not been compiled), then check on a device.
 - [ ] **5. Apply from an agent's branch.** Source and target, changed files, diff, safe conflict handling. No patch file needed.
 - [ ] **6. One-tap undo.** Explains what is reverted, protects later changes, refuses ambiguous reversals.
 - [ ] **7. Patch history.** Patches, timestamps, files, revisions, build and test results.

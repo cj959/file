@@ -1,4 +1,5 @@
 #import "../WQReport.h"
+#import "../WQMerge.h"
 #include <assert.h>
 
 @interface FakeBoard : NSObject {
@@ -14,6 +15,37 @@
 @end
 
 static BOOL Has(NSString *text, NSString *part) { return [text rangeOfString:part].location != NSNotFound; }
+
+static NSDictionary *Run(int i, NSString *path, NSString *sha, NSString *status, id conclusion)
+{
+    return [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:i], @"id", path, @"path",
+        sha, @"head_sha", status, @"status", conclusion, @"conclusion", nil];
+}
+
+static NSString *Blocked(NSArray *runs)
+{
+    return WQMergeBlocked([NSDictionary dictionaryWithObjectsAndKeys:runs, @"workflow_runs",
+        [NSNumber numberWithUnsignedInteger:runs.count], @"total_count", nil], @"abc");
+}
+
+static void TestMerge(void)
+{
+    NSString *build = @".github/workflows/build.yml", *scan = @".github/workflows/security.yml";
+    NSDictionary *good = Run(2, build, @"abc", @"completed", @"success");
+    assert(!Blocked([NSArray arrayWithObject:good]));
+    assert(!Blocked([NSArray arrayWithObjects:good, Run(1, build, @"abc", @"completed", @"failure"), nil]));   // newer run counts
+    assert(!Blocked([NSArray arrayWithObjects:good, Run(3, scan, @"abc", @"completed", @"skipped"), nil]));
+    assert(Blocked([NSArray array]));
+    assert(Blocked([NSArray arrayWithObject:Run(1, scan, @"abc", @"completed", @"success")]));   // no build
+    assert(Blocked([NSArray arrayWithObject:Run(1, build, @"other", @"completed", @"success")]));
+    assert(Blocked([NSArray arrayWithObject:Run(1, build, @"abc", @"completed", @"skipped")]));
+    assert(Blocked([NSArray arrayWithObject:Run(1, build, @"abc", @"in_progress", [NSNull null])]));
+    assert(Blocked([NSArray arrayWithObjects:good, Run(3, scan, @"abc", @"completed", @"failure"), nil]));
+    assert(Blocked([NSArray arrayWithObjects:good, Run(3, build, @"abc", @"completed", @"cancelled"), nil]));
+    assert(WQMergeBlocked(nil, @"abc"));
+    assert(WQMergeBlocked([NSDictionary dictionaryWithObjectsAndKeys:[NSArray arrayWithObject:good], @"workflow_runs",
+        [NSNumber numberWithInt:101], @"total_count", nil], @"abc"));
+}
 
 int main(void)
 {
@@ -53,6 +85,7 @@ int main(void)
         assert(WQReportCopy(board, @"report"));
         board.refuses = YES;
         assert(!WQReportCopy(board, @"another"));
+        TestMerge();
         puts("WQReportTests: PASS");
     }
     return 0;
