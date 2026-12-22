@@ -12552,8 +12552,12 @@ static BOOL wq_crashed_last_run_take(void);
     for (UIOpenURLContext *context in contexts) {
         NSURL *url = context.URL;
         if (!url.isFileURL) continue;
+        // From the share sheet this scene is often not active yet, so
+        // wq_top_view_controller() would be nil: start at this scene's window.
         dispatch_async(dispatch_get_main_queue(), ^{
-            wq_github_open_shared(wq_top_view_controller(), url, ^{ wq_install_inspector_url(wq_top_view_controller(), url); });
+            UIViewController *top = self.window.rootViewController;
+            while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) top = top.presentedViewController;
+            wq_github_open_shared(top, url, ^{ wq_install_inspector_url(wq_top_view_controller(), url); });
         });
     }
 }
