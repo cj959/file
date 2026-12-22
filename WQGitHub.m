@@ -1475,6 +1475,8 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
 
 static void WQPatchStep(NSDictionary *job, NSUInteger index, void (^done)(NSString *problem));
 
+static NSString *WQGitBlobSHA(NSData *data);
+
 // What is at path now, counting the sections already applied; nil if nothing.
 static NSDictionary *WQPatchAt(NSDictionary *job, NSString *path)
 {
@@ -1509,12 +1511,39 @@ static void WQPatchStore(NSDictionary *job, NSUInteger index, NSDictionary *sour
     if (fresh) {
         NSMutableDictionary *made = [NSMutableDictionary dictionary];
         made[@"mode"] = file[@"mode"] ?: source[@"mode"] ?: @"100644";
-        if (out) made[@"content"] = out;
+        if ([made[@"mode"] isEqual:@"160000"] && out) {
+            NSString *commit = [out hasPrefix:@"Subproject commit "]
+                ? [[out substringFromIndex:18] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+            NSCharacterSet *other = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+            if (commit.length != 40 || [commit rangeOfCharacterFromSet:other].location != NSNotFound) {
+                done([fresh stringByAppendingString:@": the submodule commit is not a full commit ID."]);
+                return;
+            }
+            made[@"sha"] = commit;
+        }
+        else if (out) made[@"content"] = out;
+        else if (source[@"data"]) made[@"data"] = source[@"data"];
         else if (source[@"content"]) made[@"content"] = source[@"content"];
         else if (source[@"sha"]) made[@"sha"] = source[@"sha"];
         else made[@"content"] = @"";
         ((NSMutableDictionary *)job[@"result"])[fresh] = made;
     }
+    WQPatchStep(job, index + 1, done);
+}
+
+static void WQPatchStoreBinary(NSDictionary *job, NSUInteger index, NSDictionary *source, NSData *before, void (^done)(NSString *))
+{
+    NSDictionary *file = job[@"files"][index];
+    NSString *old = file[@"old"], *fresh = file[@"new"], *problem = nil;
+    NSData *data = WQPatchBinary(before, file[@"binary"], &problem);
+    if (!data) { done([NSString stringWithFormat:@"%@: %@", fresh, problem]); return; }
+    NSString *wanted = file[@"newid"];
+    if (wanted.length && ![WQGitBlobSHA(data) hasPrefix:wanted]) {
+        done([fresh stringByAppendingString:@": the result is not the file the patch describes."]);
+        return;
+    }
+    if (old && ![old isEqualToString:fresh]) ((NSMutableDictionary *)job[@"result"])[old] = NSNull.null;
+    ((NSMutableDictionary *)job[@"result"])[fresh] = @{@"mode": file[@"mode"] ?: source[@"mode"] ?: @"100644", @"data": data};
     WQPatchStep(job, index + 1, done);
 }
 
@@ -1525,21 +1554,33 @@ static void WQPatchStep(NSDictionary *job, NSUInteger index, void (^done)(NSStri
     NSString *old = file[@"old"], *fresh = file[@"new"];
     NSDictionary *source = old ? WQPatchAt(job, old) : nil;
     if (old && !source) { done([old stringByAppendingString:@" is not in this branch."]); return; }
-    if (source && !([source[@"mode"] isEqual:@"100644"] || [source[@"mode"] isEqual:@"100755"])) {
-        done([old stringByAppendingString:@" is a link or submodule."]);
+    if (source && !WQPatchMode(source[@"mode"])) {
+        done([old stringByAppendingString:@" cannot be patched."]);
         return;
     }
     if (fresh && ![fresh isEqualToString:old] && !WQPatchFree(job, fresh)) {
         done([fresh stringByAppendingString:@" already exists, or a file is where a folder must be."]);
         return;
     }
-    if (!source || ![file[@"hunks"] count] || source[@"content"]) {
-        WQPatchStore(job, index, source, source[@"content"], done);
+    // A deleted binary file needs no bytes.
+    BOOL binary = file[@"binary"] && fresh;
+    NSData *held = source[@"data"] ?: [source[@"content"] dataUsingEncoding:NSUTF8StringEncoding];
+    if (binary && (!source || held)) { WQPatchStoreBinary(job, index, source, held ?: [NSData data], done); return; }
+    if (!binary && [source[@"mode"] isEqual:@"160000"]) {
+        // A submodule is only a commit ID; this is how a patch writes it.
+        WQPatchStore(job, index, source, [NSString stringWithFormat:@"Subproject commit %@\n", source[@"sha"]], done);
+        return;
+    }
+    if (!binary && (!source || ![file[@"hunks"] count] || held)) {
+        NSString *text = held ? [[NSString alloc] initWithData:held encoding:NSUTF8StringEncoding] : nil;
+        if (held && !text && [file[@"hunks"] count]) { done([old stringByAppendingString:@" is not a text file."]); return; }
+        WQPatchStore(job, index, source, text, done);
         return;
     }
     WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/git/blobs/%@", job[@"repo"], source[@"sha"]], nil, YES,
         ^(id data, NSString *error) {
         if (error) { done(error); return; }
+        if (binary) { WQPatchStoreBinary(job, index, source, data, done); return; }
         NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (!text) { done([old stringByAppendingString:@" is not a text file."]); return; }
         WQPatchStore(job, index, source, text, done);
@@ -1592,7 +1633,7 @@ static WQApplyMake WQApplyPatch(NSArray *files)
                 }
                 NSMutableDictionary *entry = [made mutableCopy];
                 entry[@"path"] = path;
-                entry[@"type"] = @"blob";
+                entry[@"type"] = [entry[@"mode"] isEqual:@"160000"] ? @"commit" : @"blob";
                 [changes addObject:entry];
             }
             done(changes, problem);
@@ -1746,6 +1787,11 @@ static void WQApplyShowChange(UIViewController *from, NSDictionary *ready, NSDic
 {
     NSString *path = change[@"path"];
     NSDictionary *old = ready[@"existing"][path];
+    if ([change[@"mode"] isEqual:@"160000"]) {
+        WQGHShowText(from, path.lastPathComponent, [NSString stringWithFormat:@"=== Submodule commit\nNEW: %@\nCURRENT: %@",
+            change[@"sha"] == NSNull.null ? @"(deleted)" : change[@"sha"], old[@"sha"] ?: @"(none)"]);
+        return;
+    }
     NSData *data = change[@"data"] ?: [change[@"content"] dataUsingEncoding:NSUTF8StringEncoding];
     NSString *proposed = change[@"sha"] == NSNull.null ? @"(deleted)"
         : !data ? @"(same content as before)"
@@ -2028,6 +2074,8 @@ static void WQApplyReview(UIViewController *from, NSString *repo, NSString *bran
                 NSString *what = change[@"sha"] == NSNull.null ? @"Deleted" : ready[@"existing"][path] ? @"Changed" : @"New file";
                 if ([low hasPrefix:@".github/"] || [@[@"sh", @"py", @"m", @"h", @"swift", @"plist"] containsObject:low.pathExtension])
                     what = [what stringByAppendingString:@" · code or build file, read it"];
+                if ([change[@"mode"] isEqual:@"120000"]) what = [what stringByAppendingString:@" · link"];
+                if ([change[@"mode"] isEqual:@"160000"]) what = [what stringByAppendingString:@" · submodule"];
                 [rows addObject:WQGHRow(path, what, ^(UIViewController *list) { WQApplyShowChange(list, ready, change); })];
             }
             done(rows, nil);

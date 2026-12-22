@@ -32,7 +32,7 @@ int main(void)
         assert(Refused(HEAD @"@@ -1,3 +1,3 @@\n a\n"));
         assert(Refused(@"--- a/../x\n+++ b/../x\n@@ -1 +1 @@\n-a\n+b\n"));
         assert(Refused(@"--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n"));
-        assert(Refused(@"diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc\n"));
+        assert(!Refused(@"diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc\n"));
         assert(Refused(@"diff --git a/p b/p\nGIT binary patch\n"));
         NSString *problem = nil;
         NSArray *files = WQPatchParse(@"diff --git a/o b/n\nsimilarity index 100%\nrename from o\nrename to n\n"

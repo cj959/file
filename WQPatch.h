@@ -8,10 +8,14 @@
 //  match, is refused. Foundation only, so the host tests can run it.
 //
 #import <Foundation/Foundation.h>
+#import <zlib.h>
 
 // One file section is a dictionary:
 //   old, new  path strings; old is absent for a new file, new for a deleted one
-//   mode      the new file mode, when the patch states one
+//   mode      the new file mode, when the patch states one (100644, 100755,
+//             120000 for a link, 160000 for a submodule)
+//   binary    {delta, size, data (zlib)} from "git diff --binary"
+//   newid     the start of the new blob name, from the "index" line
 //   hunks     array of {start, old (lines), new (lines), oldOpen, newOpen}
 //             "Open" means that side ends without a newline.
 
@@ -75,6 +79,37 @@ static inline NSArray *WQPatchFail(NSString **problem, NSString *text)
 {
     if (problem) *problem = text;
     return nil;
+}
+
+static inline BOOL WQPatchMode(NSString *mode)
+{
+    return [mode isEqualToString:@"100644"] || [mode isEqualToString:@"100755"]
+        || [mode isEqualToString:@"120000"] || [mode isEqualToString:@"160000"];
+}
+
+// One line of git's base85, appended to out. NO if it is damaged.
+static inline BOOL WQPatchDecode85(NSString *line, NSMutableData *out)
+{
+    static const char *digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+    unichar first = [line characterAtIndex:0];
+    NSUInteger bytes = first >= 'A' && first <= 'Z' ? (NSUInteger)(first - 'A' + 1)
+        : first >= 'a' && first <= 'z' ? (NSUInteger)(first - 'a' + 27) : 0;
+    if (!bytes || line.length != 1 + (bytes + 3) / 4 * 5) return NO;
+    for (NSUInteger at = 1; bytes; at += 5) {
+        unsigned long long word = 0;
+        for (NSUInteger n = 0; n < 5; n++) {
+            unichar c = [line characterAtIndex:at + n];
+            const char *found = c && c < 128 ? strchr(digits, (int)c) : NULL;
+            if (!found) return NO;
+            word = word * 85 + (unsigned long long)(found - digits);
+        }
+        if (word > 0xFFFFFFFFULL) return NO;
+        unsigned char four[4] = {(unsigned char)(word >> 24), (unsigned char)(word >> 16), (unsigned char)(word >> 8), (unsigned char)word};
+        NSUInteger take = bytes < 4 ? bytes : 4;
+        [out appendBytes:four length:take];
+        bytes -= take;
+    }
+    return YES;
 }
 
 static inline NSString *WQPatchTrimEnd(NSString *line)
@@ -239,13 +274,30 @@ static inline NSArray *WQPatchParse(NSString *patch, NSString **problem)
             [file setObject:line forKey:@"header"];
             [files addObject:file];
             named = NO;
-        } else if (WQPatchStarts(line, @"GIT binary patch") || WQPatchStarts(line, @"Binary files ")) {
-            return WQPatchFail(problem, @"Binary changes are not supported.");
+        } else if (WQPatchStarts(line, @"Binary files ")) {
+            return WQPatchFail(problem, @"The patch holds no binary data. Make it with git diff --binary.");
+        } else if (WQPatchStarts(line, @"GIT binary patch")) {
+            // The first block makes the new file; the one after it undoes that.
+            NSArray *head = i + 1 < count ? [WQPatchTrimEnd([lines objectAtIndex:i + 1]) componentsSeparatedByString:@" "] : nil;
+            BOOL delta = head.count == 2 && [[head objectAtIndex:0] isEqualToString:@"delta"];
+            if (!file || head.count != 2 || (!delta && ![[head objectAtIndex:0] isEqualToString:@"literal"]))
+                return WQPatchFail(problem, @"A binary change is damaged.");
+            NSMutableData *data = [NSMutableData data];
+            for (i += 2; i < count && WQPatchTrimEnd([lines objectAtIndex:i]).length; i++)
+                if (!WQPatchDecode85(WQPatchTrimEnd([lines objectAtIndex:i]), data))
+                    return WQPatchFail(problem, @"A binary change is damaged.");
+            // The empty line shows that the block is whole.
+            if (i >= count || !data.length) return WQPatchFail(problem, @"A binary change is cut short.");
+            [file setObject:[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithBool:delta], @"delta",
+                [NSNumber numberWithLongLong:[[head objectAtIndex:1] longLongValue]], @"size", data, @"data", nil] forKey:@"binary"];
+        } else if (file && !named && WQPatchStarts(line, @"index ")) {
+            NSArray *words = [line componentsSeparatedByString:@" "];
+            NSArray *ids = [[words objectAtIndex:1] componentsSeparatedByString:@".."];
+            if (ids.count == 2) [file setObject:WQPatchTrimEnd([ids objectAtIndex:1]) forKey:@"newid"];
         } else if (file && !named && (WQPatchStarts(line, @"new file mode ") || WQPatchStarts(line, @"new mode ")
                 || WQPatchStarts(line, @"deleted file mode "))) {
             NSString *mode = [[line componentsSeparatedByString:@" "] lastObject];
-            if (![mode isEqualToString:@"100644"] && ![mode isEqualToString:@"100755"])
-                return WQPatchFail(problem, @"Links and submodules are not supported.");
+            if (!WQPatchMode(mode)) return WQPatchFail(problem, @"The patch has an unknown file mode.");
             if (WQPatchStarts(line, @"deleted")) [file setObject:@"1" forKey:@"gone"];
             else {
                 [file setObject:mode forKey:@"mode"];
@@ -366,6 +418,61 @@ static inline NSInteger WQPatchFind(NSArray *lines, NSArray *wanted)
         if (found >= 0) return found;
     }
     return -1;
+}
+
+// The new bytes of a binary section. old is what the file holds now.
+static inline NSData *WQPatchBinary(NSData *old, NSDictionary *binary, NSString **problem)
+{
+    long long size = [[binary objectForKey:@"size"] longLongValue];
+    NSData *packed = [binary objectForKey:@"data"];
+    const long long most = 100 * 1024 * 1024;
+    if (problem) *problem = @"A binary change is damaged or over 100 MB.";
+    if (size < 0 || size > most) return nil;
+    NSMutableData *raw = [NSMutableData dataWithLength:(NSUInteger)size + 1];
+    uLongf got = (uLongf)size + 1;
+    if (uncompress(raw.mutableBytes, &got, packed.bytes, (uLong)packed.length) != Z_OK || got != (uLongf)size) return nil;
+    [raw setLength:(NSUInteger)size];
+    if (![[binary objectForKey:@"delta"] boolValue]) return raw;
+
+    // A delta: both sizes, then "copy from old" and "insert these" steps.
+    const unsigned char *p = raw.bytes, *end = p + raw.length, *from = old.bytes;
+    unsigned long long sizes[2] = {0, 0};
+    for (int n = 0; n < 2; n++) {
+        int shift = 0;
+        unsigned char c = 0x80;
+        while (c & 0x80) {
+            if (p >= end || shift > 35) return nil;
+            c = *p++;
+            sizes[n] |= (unsigned long long)(c & 0x7F) << shift;
+            shift += 7;
+        }
+    }
+    if (sizes[0] != old.length) {
+        if (problem) *problem = @"The binary file in this branch is not the one the patch was made from.";
+        return nil;
+    }
+    if (sizes[1] > (unsigned long long)most) return nil;
+    NSMutableData *out = [NSMutableData data];
+    while (p < end) {
+        unsigned char op = *p++;
+        if (op & 0x80) {
+            unsigned long long at = 0, length = 0;
+            for (int bit = 0; bit < 7; bit++) {
+                if (!(op & (1 << bit))) continue;
+                if (p >= end) return nil;
+                if (bit < 4) at |= (unsigned long long)*p++ << (8 * bit);
+                else length |= (unsigned long long)*p++ << (8 * (bit - 4));
+            }
+            if (!length) length = 0x10000;
+            if (at + length > old.length || out.length + length > sizes[1]) return nil;
+            [out appendBytes:from + at length:(NSUInteger)length];
+        } else {
+            if (!op || op > end - p || out.length + op > sizes[1]) return nil;
+            [out appendBytes:p length:op];
+            p += op;
+        }
+    }
+    return out.length == sizes[1] ? out : nil;
 }
 
 // The text after the section's change blocks, or nil if any does not match.
