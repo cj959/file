@@ -213,6 +213,11 @@ static NSString *WQGHQuery(NSString *value)
     return [value stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet] ?: @"";
 }
 
+static NSString *WQGHEscape(NSString *path)
+{
+    return [path stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet] ?: @"";
+}
+
 // GitHub redirects downloads to a storage host, which must not get the token.
 @interface WQGHRedirect : NSObject <NSURLSessionTaskDelegate>
 @end
@@ -475,16 +480,98 @@ static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch
     });
 }
 
-static void WQGHReleases(UIViewController *from, NSString *repo)
+static void WQGHPrompt(UIViewController *from, NSString *title, NSString *message, NSString *button, void (^done)(NSString *text))
 {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:button style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) {
+        NSString *text = weakAlert.textFields.firstObject.text;
+        if (text.length) done(text);
+    }]];
+    [from presentViewController:alert animated:YES completion:nil];
+}
+
+// A file picker that hands the chosen file to a block.
+@interface WQGHPicker : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, copy) void (^picked)(NSURL *url);
+@end
+@implementation WQGHPicker
+- (void)documentPicker:(UIDocumentPickerViewController *)__unused picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
+{
+    if (urls.count) self.picked(urls.firstObject);
+}
+@end
+
+static void WQGHUploadAsset(UIViewController *from, NSString *repo, id releaseID)
+{
+    static WQGHPicker *delegate; // the picker holds its delegate weakly
+    delegate = [WQGHPicker new];
+    delegate.picked = ^(NSURL *file) {
+        NSString *address = [NSString stringWithFormat:@"https://uploads.github.com/repos/%@/releases/%@/assets?name=%@",
+            repo, releaseID, WQGHQuery(file.lastPathComponent)];
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:address]];
+        request.HTTPMethod = @"POST";
+        [request setValue:[@"Bearer " stringByAppendingString:WQGHToken() ?: @""] forHTTPHeaderField:@"Authorization"];
+        [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+        from.navigationItem.prompt = @"Uploading…";
+        [[NSURLSession.sharedSession uploadTaskWithRequest:request fromFile:file
+            completionHandler:^(NSData *__unused data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            NSString *result = status == 201 ? @"Uploaded." : error.localizedDescription
+                ?: [NSString stringWithFormat:@"Upload failed (%ld).", (long)status];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                from.navigationItem.prompt = nil;
+                WQGHTell(from, result);
+            });
+        }] resume];
+    };
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
+    picker.delegate = delegate;
+    [from presentViewController:picker animated:YES completion:nil];
+}
+
+static void WQGHReleases(UIViewController *from, NSString *repo, NSString *branch)
+{
+    NSString *api = [NSString stringWithFormat:@"/repos/%@/releases", repo];
     WQGHPush(from, @"Releases", ^(WQGHRows done) {
-        WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/releases", repo], nil, NO, ^(id json, NSString *error) {
+        WQGHSend(@"GET", api, nil, NO, ^(id json, NSString *error) {
             NSMutableArray *rows = [NSMutableArray array];
-            for (NSDictionary *release in json)
-                for (NSDictionary *asset in release[@"assets"])
-                    [rows addObject:WQGHRow(asset[@"name"], release[@"tag_name"], ^(UIViewController *list) {
-                        WQGHFetchShare(list, asset[@"url"], @"application/octet-stream", asset[@"name"]);
-                    })];
+            [rows addObject:WQGHRow(@"New Release…", [@"From " stringByAppendingString:branch], ^(UIViewController *list) {
+                WQGHPrompt(list, @"New Release", @"Tag name, such as v1.0", @"Publish", ^(NSString *tag) {
+                    WQGHSend(@"POST", api, @{@"tag_name": tag, @"name": tag, @"target_commitish": branch, @"generate_release_notes": @YES}, NO,
+                        ^(id __unused r, NSString *e) { if (e) WQGHTell(list, e); else [(WQGitHubList *)list load]; });
+                });
+            })];
+            for (NSDictionary *item in json) {
+                NSString *tag = item[@"tag_name"], *one = [NSString stringWithFormat:@"%@/%@", api, item[@"id"]];
+                [rows addObject:WQGHRow(tag, WQGHText(item[@"name"]), ^(UIViewController *list) {
+                    WQGHChoose(list, tag, @[
+                        WQGHChoice(@"Download Files", ^{
+                            WQGHPush(list, tag, ^(WQGHRows loaded) {
+                                WQGHSend(@"GET", one, nil, NO, ^(id release, NSString *e) {
+                                    NSMutableArray *assets = [NSMutableArray array];
+                                    for (NSDictionary *asset in release[@"assets"])
+                                        [assets addObject:WQGHRow(asset[@"name"], @"", ^(UIViewController *page) {
+                                            WQGHFetchShare(page, asset[@"url"], @"application/octet-stream", asset[@"name"]);
+                                        })];
+                                    loaded(assets, e);
+                                });
+                            });
+                        }),
+                        WQGHChoice(@"Upload File", ^{ WQGHUploadAsset(list, repo, item[@"id"]); }),
+                        [UIAlertAction actionWithTitle:@"Delete Release" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *__unused a) {
+                            WQGHChoose(list, [NSString stringWithFormat:@"Really delete %@ and its files?", tag], @[WQGHChoice(@"Yes, Delete", ^{
+                                WQGHSend(@"DELETE", one, nil, NO,
+                                    ^(id __unused r, NSString *e) { if (e) WQGHTell(list, e); else [(WQGitHubList *)list load]; });
+                            })]);
+                        }]]);
+                })];
+            }
             done(rows, error);
         });
     });
@@ -533,8 +620,22 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
     if (!self.repo) {
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
             initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(close)];
-        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-            initWithTitle:@"Token" style:UIBarButtonItemStylePlain target:self action:@selector(askToken)];
+        __weak typeof(self) weakSelf = self;
+        UIAction *(^item)(NSString *, void (^)(void)) = ^(NSString *title, void (^run)(void)) {
+            return [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *__unused a) { run(); }];
+        };
+        NSArray *add = @[
+            item(@"New Private Repo", ^{ [weakSelf wqNewRepo:YES]; }),
+            item(@"New Public Repo", ^{ [weakSelf wqNewRepo:NO]; }),
+            item(@"Fork a Repo", ^{
+                WQGHPrompt(weakSelf, @"Fork a Repo", @"owner/name", @"Fork", ^(NSString *name) {
+                    [weakSelf wqRepo:@"POST" path:[NSString stringWithFormat:@"/repos/%@/forks", WQGHEscape(name)] body:@{}
+                        done:@"Fork started. Pull to refresh in a moment."];
+                });
+            })];
+        self.navigationItem.rightBarButtonItems = @[
+            [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] menu:[UIMenu menuWithChildren:add]],
+            [[UIBarButtonItem alloc] initWithTitle:@"Token" style:UIBarButtonItemStylePlain target:self action:@selector(askToken)]];
     }
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
@@ -683,6 +784,60 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
         if (words.length) WQGHFind(self, self.repo, self.branch, words, inside);
     }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)wqRepo:(NSString *)method path:(NSString *)path body:(NSDictionary *)body done:(NSString *)message
+{
+    WQGHSend(method, path, body, NO, ^(id __unused r, NSString *error) {
+        if (error) { WQGHTell(self, error); return; }
+        [self load];
+        WQGHTell(self, message);
+    });
+}
+
+- (void)wqNewRepo:(BOOL)isPrivate
+{
+    WQGHPrompt(self, isPrivate ? @"New Private Repo" : @"New Public Repo", nil, @"Create", ^(NSString *name) {
+        [self wqRepo:@"POST" path:@"/user/repos" body:@{@"name": name, @"private": @(isPrivate), @"auto_init": @YES} done:@"Created."];
+    });
+}
+
+- (UIContextMenuConfiguration *)wqRepoMenu:(NSDictionary *)repo
+{
+    NSString *full = repo[@"full_name"];
+    NSString *api = [@"/repos/" stringByAppendingString:full];
+    BOOL isPrivate = [repo[@"private"] boolValue];
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+        actionProvider:^UIMenu *(NSArray *__unused suggested) {
+        NSMutableArray *actions = [NSMutableArray array];
+        [actions addObject:[UIAction actionWithTitle:@"Rename" image:nil identifier:nil handler:^(UIAction *__unused a) {
+            WQGHPrompt(weakSelf, @"New name", full, @"Rename", ^(NSString *name) {
+                [weakSelf wqRepo:@"PATCH" path:api body:@{@"name": name} done:@"Renamed."];
+            });
+        }]];
+        NSString *flip = isPrivate ? @"Make Public" : @"Make Private";
+        [actions addObject:[UIAction actionWithTitle:flip image:nil identifier:nil handler:^(UIAction *__unused a) {
+            WQGHChoose(weakSelf, [NSString stringWithFormat:@"%@: %@?", flip, full], @[WQGHChoice(flip, ^{
+                [weakSelf wqRepo:@"PATCH" path:api body:@{@"private": isPrivate ? @NO : @YES} done:@"Visibility changed."];
+            })]);
+        }]];
+        if ([repo[@"fork"] boolValue])
+            [actions addObject:[UIAction actionWithTitle:@"Sync Fork" image:nil identifier:nil handler:^(UIAction *__unused a) {
+                [weakSelf wqRepo:@"POST" path:[api stringByAppendingString:@"/merge-upstream"]
+                    body:@{@"branch": repo[@"default_branch"]} done:@"Synced."];
+            }]];
+        UIAction *del = [UIAction actionWithTitle:@"Delete Repo" image:nil identifier:nil handler:^(UIAction *__unused a) {
+            WQGHPrompt(weakSelf, @"Delete Repo", [NSString stringWithFormat:@"This cannot be undone here. Type %@ to confirm.", full],
+                @"Delete", ^(NSString *typed) {
+                if ([typed isEqualToString:full]) [weakSelf wqRepo:@"DELETE" path:api body:nil done:@"Deleted."];
+                else WQGHTell(weakSelf, @"The name did not match. Nothing was deleted.");
+            });
+        }];
+        del.attributes = UIMenuElementAttributesDestructive;
+        [actions addObject:del];
+        return [UIMenu menuWithChildren:actions];
+    }];
 }
 
 - (void)wqSelect
@@ -875,7 +1030,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
         item(@"Find Files", @"magnifyingglass", ^{ [weakSelf wqSearch:NO]; }),
         item(@"Search Text", @"text.magnifyingglass", ^{ [weakSelf wqSearch:YES]; }),
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
-        item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo); })];
+        item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo, weakSelf.branch); })];
     self.navigationItem.rightBarButtonItems = @[
         [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] menu:[UIMenu menuWithChildren:@[file, folder, upload]]],
         [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:more]]];
@@ -961,8 +1116,8 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 - (UIContextMenuConfiguration *)tableView:(UITableView *)__unused tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)__unused point
 {
-    if (!self.repo) return nil;
     NSDictionary *item = _items[(NSUInteger)indexPath.row];
+    if (!self.repo) return [self wqRepoMenu:item];
     NSString *path = item[@"path"];
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
