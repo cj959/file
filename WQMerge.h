@@ -37,3 +37,32 @@ static inline NSString *WQMergeBlocked(id answer, NSString *sha)
     }
     return built ? nil : @"build.yml has not passed for this commit.";
 }
+
+static inline BOOL WQBranchSame(NSDictionary *a, NSDictionary *b)
+{
+    if (!a || !b) return !a && !b;
+    return [[a objectForKey:@"sha"] isEqual:[b objectForKey:@"sha"]]
+        && [[a objectForKey:@"mode"] isEqual:[b objectForKey:@"mode"]];
+}
+
+// What a branch changed since it left the target. The arguments are path -> tree
+// entry at the merge base, the branch and the target. Returns "changes" (entries
+// as Apply uses them, sorted by path), "existing" (path -> entry at the base) and
+// "overlap" (paths the target changed differently, which may conflict).
+static inline NSDictionary *WQBranchCompare(NSDictionary *base, NSDictionary *source, NSDictionary *target)
+{
+    NSMutableSet *paths = [NSMutableSet setWithArray:[base allKeys]];
+    [paths addObjectsFromArray:[source allKeys]];
+    NSMutableArray *changes = [NSMutableArray array], *overlap = [NSMutableArray array];
+    NSMutableDictionary *existing = [NSMutableDictionary dictionary];
+    for (NSString *path in [[paths allObjects] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *was = [base objectForKey:path], *is = [source objectForKey:path], *now = [target objectForKey:path];
+        if (WQBranchSame(was, is)) continue;
+        NSDictionary *change = is ? is : [NSDictionary dictionaryWithObjectsAndKeys:path, @"path",
+            [NSNull null], @"sha", [was objectForKey:@"mode"], @"mode", nil];
+        [changes addObject:change];
+        if (was) [existing setObject:was forKey:path];
+        if (!WQBranchSame(was, now) && !WQBranchSame(is, now)) [overlap addObject:path];
+    }
+    return [NSDictionary dictionaryWithObjectsAndKeys:changes, @"changes", existing, @"existing", overlap, @"overlap", nil];
+}

@@ -23,5 +23,9 @@ Check an item only after its acceptance criteria are implemented, tested and ver
   - Limits: the offer is lost if Review is closed; repositories without `.github/workflows/build.yml` are never offered a merge.
   - Remaining: macOS test suite and iOS build (the screen has not been compiled), then check on a device.
 - [ ] **5. Apply from an agent's branch.** Source and target, changed files, diff, safe conflict handling. No patch file needed.
+  - Done: Branches → a branch → Review and Merge into the current one. Shows ahead/behind, changed files and diffs. Merge is a fast-forward to the reviewed commit, only after `build.yml` passed for it. A branch that is behind is first updated from the target (GitHub changes nothing on a conflict); conflict details can be copied for Claude.
+  - Verified: compare and conflict text tests in `WQReportTests` on Linux (GNUstep).
+  - Limits: repositories without `build.yml` are not offered this merge; very large repositories are refused; renames show as delete and add.
+  - Remaining: macOS test suite and iOS build (the screen has not been compiled), then check on a device.
 - [ ] **6. One-tap undo.** Explains what is reverted, protects later changes, refuses ambiguous reversals.
 - [ ] **7. Patch history.** Patches, timestamps, files, revisions, build and test results.

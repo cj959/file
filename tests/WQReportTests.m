@@ -47,11 +47,25 @@ static void TestMerge(void)
         [NSNumber numberWithInt:101], @"total_count", nil], @"abc"));
 }
 
+static NSDictionary *Blob(NSString *sha)
+{
+    return [NSDictionary dictionaryWithObjectsAndKeys:sha, @"sha", @"100644", @"mode", nil];
+}
+
 int main(void)
 {
     @autoreleasepool {
         NSString *secrets = @"ghp_abcdefghijklmnopqrstuvwxyz0123\nAuthorization: Basic dXNlcjpwYXNz\n"
             @"API_KEY=hunter2hunter2\nhttps://bob:pa55word@host/x\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow";
+        NSDictionary *both = WQBranchCompare(
+            [NSDictionary dictionaryWithObjectsAndKeys:Blob(@"1"), @"a", Blob(@"1"), @"b", Blob(@"1"), @"gone", Blob(@"1"), @"same", nil],
+            [NSDictionary dictionaryWithObjectsAndKeys:Blob(@"2"), @"a", Blob(@"2"), @"b", Blob(@"1"), @"same", Blob(@"3"), @"new", nil],
+            [NSDictionary dictionaryWithObjectsAndKeys:Blob(@"3"), @"a", Blob(@"2"), @"b", Blob(@"1"), @"gone", Blob(@"9"), @"same", nil]);
+        assert([[both objectForKey:@"changes"] count] == 4);
+        assert([[both objectForKey:@"overlap"] isEqual:[NSArray arrayWithObject:@"a"]]);
+        assert([[both objectForKey:@"existing"] count] == 3);
+        assert(Has(WQReportConflict(@"o/r", @"agent", nil, @"main", @"abc", @"Merge conflict", [NSArray arrayWithObject:@"a.m"]), @"a.m"));
+        assert(Has(WQReportConflict(@"o/r", nil, nil, nil, nil, nil, nil), @"(not available)"));
         NSString *clean = WQReportRedact(secrets);
         assert(!Has(clean, @"ghp_") && !Has(clean, @"dXNl") && !Has(clean, @"hunter2") && !Has(clean, @"pa55") && !Has(clean, @"MIIE"));
         assert(Has(WQReportRedact(@"a.m:3: error: expected ';'"), @"a.m:3: error: expected ';'"));

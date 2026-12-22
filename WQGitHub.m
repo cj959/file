@@ -1036,6 +1036,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 
 // repo == nil lists repositories; otherwise the folder `path` of repo.
 static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branch);
+static void WQBranchReview(UIViewController *from, NSString *repo, NSString *source, NSString *target);
 
 @interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate, UISearchResultsUpdating>
 @property (nonatomic, copy) NSString *repo, *path, *branch;
@@ -1494,6 +1495,9 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
                                     [out appendFormat:@"=== %@ (%@)\n%@\n\n", f[@"filename"], f[@"status"], WQGHText(f[@"patch"])];
                                 WQGHShowText(list, name, out);
                             });
+                        })];
+                        [actions addObject:WQGHChoice([@"Review and Merge into " stringByAppendingString:current], ^{
+                            WQBranchReview(list, repo, name, current);
                         })];
                         [actions addObject:WQGHChoice([@"Merge into " stringByAppendingString:current], ^{
                             WQGHSend(@"POST", [api stringByAppendingString:@"/merges"], @{@"base": current, @"head": name}, NO,
@@ -2584,7 +2588,11 @@ static void WQApplyMerge(UIViewController *list, NSString *repo, NSMutableDictio
                 list.view.userInteractionEnabled = YES;
                 if (error) WQGHTell(list, [NSString stringWithFormat:
                     @"Not merged. %@ may have new commits or be protected. %@", base, error]);
-                else state[@"merged"] = @YES;
+                else {
+                    state[@"merged"] = @YES;
+                    void (^then)(void) = state[@"then"];
+                    if (then) then();
+                }
                 [(WQGitHubList *)list load];
             });
         });
@@ -2657,6 +2665,148 @@ static void WQApplyReview(UIViewController *from, NSString *repo, NSString *bran
 }
 
 // Repo, then branch, then whatever `next` shows.
+// Reviewing a branch someone else pushed. Everything on the screen belongs to the
+// two commits read when it loaded, and only that reviewed commit can be merged.
+
+// path -> entry for every file of a commit.
+static void WQBranchTree(NSString *git, NSString *commit, void (^done)(NSDictionary *files, NSString *problem))
+{
+    WQGHSend(@"GET", [NSString stringWithFormat:@"%@/commits/%@", git, commit], nil, NO, ^(id got, NSString *e1) {
+        if (e1) { done(nil, e1); return; }
+        WQGHSend(@"GET", [NSString stringWithFormat:@"%@/trees/%@?recursive=1", git, got[@"tree"][@"sha"]], nil, NO,
+            ^(id tree, NSString *e2) {
+            if (e2) { done(nil, e2); return; }
+            if ([tree[@"truncated"] boolValue]) { done(nil, @"This repository is too large to review here."); return; }
+            NSMutableDictionary *files = [NSMutableDictionary dictionary];
+            for (NSDictionary *entry in tree[@"tree"])
+                if (![entry[@"type"] isEqual:@"tree"]) files[entry[@"path"]] = entry;
+            done(files, nil);
+        });
+    });
+}
+
+static void WQBranchLoad(NSString *repo, NSString *source, NSString *target,
+                         void (^done)(NSDictionary *review, NSString *problem))
+{
+    NSString *api = [@"/repos/" stringByAppendingString:repo];
+    NSString *git = [api stringByAppendingString:@"/git"];
+    void (^head)(NSString *, void (^)(NSString *)) = ^(NSString *branch, void (^got)(NSString *)) {
+        WQGHSend(@"GET", [NSString stringWithFormat:@"%@/ref/heads/%@", git, WQGHEscape(branch)], nil, NO,
+            ^(id ref, NSString *error) {
+            if (error) done(nil, error);
+            else got(ref[@"object"][@"sha"]);
+        });
+    };
+    head(target, ^(NSString *onto) {
+        head(source, ^(NSString *tip) {
+            WQGHSend(@"GET", [NSString stringWithFormat:@"%@/compare/%@...%@?per_page=1", api, onto, tip], nil, NO,
+                ^(id compare, NSString *error) {
+                if (error) { done(nil, error); return; }
+                NSString *fork = compare[@"merge_base_commit"][@"sha"];
+                if (!fork) { done(nil, @"These branches share no history."); return; }
+                WQBranchTree(git, fork, ^(NSDictionary *base, NSString *e1) {
+                    if (e1) { done(nil, e1); return; }
+                    WQBranchTree(git, tip, ^(NSDictionary *theirs, NSString *e2) {
+                        if (e2) { done(nil, e2); return; }
+                        WQBranchTree(git, onto, ^(NSDictionary *ours, NSString *e3) {
+                            if (e3) { done(nil, e3); return; }
+                            NSMutableDictionary *review = [WQBranchCompare(base, theirs, ours) mutableCopy];
+                            review[@"git"] = git;
+                            review[@"source"] = tip;
+                            review[@"target"] = onto;
+                            review[@"ahead"] = compare[@"ahead_by"];
+                            review[@"behind"] = compare[@"behind_by"];
+                            done(review, nil);
+                        });
+                    });
+                });
+            });
+        });
+    });
+}
+
+// Brings the target's new commits into the source branch, so the result can be
+// built before it is merged. GitHub changes nothing if there is a conflict.
+static void WQBranchUpdate(UIViewController *list, NSString *repo, NSString *source, NSString *target, NSDictionary *review)
+{
+    NSString *ask = [NSString stringWithFormat:@"Add the new commits of %@ to %@? This adds a merge commit to %@. "
+        @"%@ is not changed.", target, source, source, target];
+    WQGHChoose(list, ask, @[WQGHChoice(@"Update", ^{
+        list.view.userInteractionEnabled = NO;
+        WQGHSend(@"POST", [NSString stringWithFormat:@"/repos/%@/merges", repo],
+            @{@"base": source, @"head": review[@"target"]}, NO, ^(id __unused r, NSString *error) {
+            list.view.userInteractionEnabled = YES;
+            if (error) WQGHRefused(list, error, WQReportConflict(repo, source, review[@"source"], target,
+                review[@"target"], error, review[@"overlap"]));
+            [(WQGitHubList *)list load];
+        });
+    })]);
+}
+
+static void WQBranchReview(UIViewController *from, NSString *repo, NSString *source, NSString *target)
+{
+    NSMutableDictionary *state = [NSMutableDictionary dictionary];
+    WQGHPush(from, @"Review Branch", ^(WQGHRows done) {
+        NSString *title = [NSString stringWithFormat:@"%@ into %@", source, target];
+        if (state[@"merged"]) {
+            done(@[WQGHRow(@"Merged", title, ^(UIViewController *__unused list) {})], nil);
+            return;
+        }
+        WQBranchLoad(repo, source, target, ^(NSDictionary *review, NSString *problem) {
+            if (problem) { done(@[], problem); return; }
+            NSString *tip = review[@"source"];
+            NSArray *overlap = review[@"overlap"], *changes = review[@"changes"];
+            NSInteger ahead = [review[@"ahead"] integerValue], behind = [review[@"behind"] integerValue];
+            NSMutableArray *rows = [NSMutableArray array];
+            [rows addObject:WQGHRow(title, [NSString stringWithFormat:@"%@ · %ld ahead, %ld behind · %lu file(s)",
+                [tip substringToIndex:7], (long)ahead, (long)behind, (unsigned long)changes.count],
+                ^(UIViewController *__unused list) {})];
+            if (!ahead) { done(rows, @"Nothing to merge."); return; }
+            [rows addObject:WQGHRow(@"Build Result", @"Check it, start it or copy errors", ^(UIViewController *list) {
+                WQBuildResult(list, repo, source, tip);
+            })];
+            if (overlap.count)
+                [rows addObject:WQGHRow(@"Copy Conflict Details for Claude",
+                    [NSString stringWithFormat:@"%lu file(s) changed on both branches", (unsigned long)overlap.count],
+                    ^(UIViewController *list) {
+                    WQCopyForClaude(list, WQReportConflict(repo, source, tip, target, review[@"target"],
+                        @"Both branches changed the same files.", overlap));
+                })];
+            void (^finish)(NSDictionary *) = ^(NSDictionary *action) {
+                [rows addObject:action];
+                for (NSDictionary *change in changes) {
+                    NSString *path = change[@"path"];
+                    NSString *what = change[@"sha"] == NSNull.null ? @"Deleted"
+                        : review[@"existing"][path] ? @"Changed" : @"New file";
+                    if ([path.lowercaseString hasPrefix:@".github/"]) what = [what stringByAppendingString:@" · build file, read it"];
+                    if ([overlap containsObject:path]) what = [what stringByAppendingFormat:@" · also changed on %@", target];
+                    [rows addObject:WQGHRow(path, what, ^(UIViewController *list) { WQApplyShowChange(list, review, change); })];
+                }
+                done(rows, nil);
+            };
+            if (behind) {
+                finish(WQGHRow([@"Update from " stringByAppendingString:target], @"Needed before merging, then build again",
+                    ^(UIViewController *list) { WQBranchUpdate(list, repo, source, target, review); }));
+                return;
+            }
+            WQApplyChecks(repo, tip, ^(NSString *blocked) {
+                if (blocked) {
+                    finish(WQGHRow(@"Cannot Merge Yet", [blocked stringByAppendingString:@" Pull to refresh."],
+                        ^(UIViewController *list) { WQGHTell(list, blocked); }));
+                    return;
+                }
+                finish(WQGHRow([@"Merge into " stringByAppendingString:target], @"The build passed", ^(UIViewController *list) {
+                    NSMutableDictionary *merge = [@{@"sha": tip, @"branch": source, @"base": target} mutableCopy];
+                    for (NSDictionary *change in changes)
+                        if ([[change[@"path"] lowercaseString] hasPrefix:@".github/"]) merge[@"workflows"] = @YES;
+                    merge[@"then"] = ^{ state[@"merged"] = @YES; };
+                    WQApplyMerge(list, repo, merge);
+                }));
+            });
+        });
+    });
+}
+
 static void WQApplyPickRepo(UIViewController *from, NSString *title, void (^next)(UIViewController *list, NSString *repo, NSString *branch))
 {
     WQGitHubList *repos = [[WQGitHubList alloc] initWithStyle:UITableViewStyleInsetGrouped];

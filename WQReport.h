@@ -124,3 +124,20 @@ static inline NSString *WQReportRejected(NSString *repo, NSString *branch, NSStr
     if ([report rangeOfString:@"[redacted"].location == NSNotFound) return report;
     return [report stringByAppendingString:@"\nText marked [redacted] was hidden here and is not what the file holds.\n"];
 }
+
+static inline NSString *WQReportConflict(NSString *repo, NSString *source, NSString *sourceCommit,
+                                         NSString *target, NSString *targetCommit, NSString *reason, NSArray *paths)
+{
+    NSString *list = @"(not available)";
+    if (paths.count) {
+        NSUInteger shown = MIN(paths.count, (NSUInteger)100);
+        list = [[paths subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@"\n"];
+        if (paths.count > shown) list = [list stringByAppendingFormat:@"\n(%lu more)", (unsigned long)(paths.count - shown)];
+    }
+    return WQReportRedact([NSString stringWithFormat:
+        @"A branch could not be merged cleanly. Please update it to fit the target.\n\n"
+        @"Repository: %@\nSource branch: %@\nSource commit: %@\nTarget branch: %@\nTarget commit: %@\n\nReason: %@\n\n"
+        @"Files changed on both branches:\n%@\n",
+        WQReportValue(repo), WQReportValue(source), WQReportValue(sourceCommit), WQReportValue(target),
+        WQReportValue(targetCommit), WQReportValue(reason), list]);
+}
