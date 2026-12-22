@@ -645,7 +645,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 }
 
 // repo == nil lists repositories; otherwise the folder `path` of repo.
-@interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate>
+@interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate>
 @property (nonatomic, copy) NSString *repo, *path, *branch;
 @end
 
@@ -680,7 +680,18 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
     }
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
-    if (self.repo) [self addMenu];
+    if (self.repo) {
+        [self addMenu];
+        UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
+        search.searchBar.delegate = self;
+        search.searchBar.placeholder = @"Search this repo";
+        search.searchBar.scopeButtonTitles = @[@"Files", @"Text"];
+        search.obscuresBackgroundDuringPresentation = NO;
+        search.hidesNavigationBarDuringPresentation = NO;
+        self.navigationItem.searchController = search;
+        self.navigationItem.hidesSearchBarWhenScrolling = NO;
+        self.definesPresentationContext = YES;
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -813,18 +824,19 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)wqSearch:(BOOL)inside
+- (void)searchBar:(UISearchBar *)searchBar selectedScopeButtonIndexDidChange:(NSInteger)scope
 {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:inside ? @"Search Text" : @"Find Files"
-        message:inside ? @"Searches the default branch." : nil preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:nil];
-    __weak UIAlertController *weakAlert = alert;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Search" style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) {
-        NSString *words = weakAlert.textFields.firstObject.text;
-        if (words.length) WQGHFind(self, self.repo, self.branch, words, inside);
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    searchBar.placeholder = scope == 1 ? @"Search text (default branch only)" : @"Search this repo";
+}
+
+// Scope 0 = file names (current branch), scope 1 = code search (default branch only).
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar
+{
+    NSString *words = [searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!words.length) return;
+    BOOL inside = searchBar.selectedScopeButtonIndex == 1;
+    self.navigationItem.searchController.active = NO;
+    WQGHFind(self, self.repo, self.branch, words, inside);
 }
 
 - (void)wqRepo:(NSString *)method path:(NSString *)path body:(NSDictionary *)body done:(NSString *)message
@@ -1063,8 +1075,6 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
                 @"application/vnd.github+json", [weakSelf.repo.lastPathComponent stringByAppendingString:@".zip"]);
         }),
         item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
-        item(@"Find Files", @"magnifyingglass", ^{ [weakSelf wqSearch:NO]; }),
-        item(@"Search Text", @"text.magnifyingglass", ^{ [weakSelf wqSearch:YES]; }),
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo, weakSelf.branch); })];
     self.navigationItem.rightBarButtonItems = @[
