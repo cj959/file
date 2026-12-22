@@ -505,7 +505,7 @@ static BOOL wq_zip_extract_entry(int fd, uint64_t fileSize, const WQZipItem *it,
                                  WQArchiveCancelled cancelled, WQArchiveProgress progress, NSString **error)
 {
     uint8_t lh[30];
-    if (it->offset + 30 > fileSize || !wq_pread_all(fd, lh, 30, (off_t)it->offset) || wq_rd32(lh) != 0x04034b50) {
+    if (fileSize < 30 || it->offset > fileSize - 30 || !wq_pread_all(fd, lh, 30, (off_t)it->offset) || wq_rd32(lh) != 0x04034b50) {
         *error = WQLocalized(@"The ZIP file is damaged (bad entry header)"); return NO;
     }
     uint64_t dataPos = it->offset + 30 + wq_rd16(lh + 26) + wq_rd16(lh + 28);
@@ -599,9 +599,10 @@ BOOL wq_zip_extract(NSString *zipPath, NSString *outDir, WQArchiveIO *io, unsign
             break;
         }
         if (it->method == 0 && it->csize != it->usize) { ok = NO; error = WQLocalized(@"The ZIP file is damaged (bad sizes)"); break; }
+        // Compared before adding: ZIP64 sizes could wrap the total.
+        if (it->usize > maxBytes - declared) { ok = NO; error = WQLocalized(@"Not enough free space to extract this ZIP"); break; }
         declared += it->usize;
     }
-    if (ok && declared > maxBytes) { ok = NO; error = WQLocalized(@"Not enough free space to extract this ZIP"); }
     NSUInteger files = 0, skipped = 0;
     unsigned long long written = 0;
     NSFileManager *fm = NSFileManager.defaultManager;
