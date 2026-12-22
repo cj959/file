@@ -1763,6 +1763,87 @@ static void WQApplyShowChange(UIViewController *from, NSDictionary *ready, NSDic
 
 // Build alerts are local notifications: the app asks GitHub every 15 seconds.
 // Silent audio keeps it asking in the background; closing the app stops it.
+// The lines of a job log around each error, or its last lines if none match.
+static NSString *WQBuildErrorLines(NSString *log)
+{
+    NSRegularExpression *noise = [NSRegularExpression regularExpressionWithPattern:
+        @"^\\uFEFF?\\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z |\\x1B\\[[0-9;]*m" options:NSRegularExpressionAnchorsMatchLines error:NULL];
+    NSString *clean = [noise stringByReplacingMatchesInString:log options:0 range:NSMakeRange(0, log.length) withTemplate:@""];
+    NSArray<NSString *> *lines = [clean componentsSeparatedByString:@"\n"];
+    NSMutableIndexSet *keep = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        NSString *line = lines[i];
+        if (![line containsString:@"error:"] && ![line containsString:@"##[error]"] && ![line containsString:@"FAIL"]) continue;
+        NSUInteger from = i < 3 ? 0 : i - 3;
+        [keep addIndexesInRange:NSMakeRange(from, MIN(lines.count, i + 4) - from)];
+    }
+    if (!keep.count) {
+        NSUInteger from = lines.count > 80 ? lines.count - 80 : 0;
+        return [[lines subarrayWithRange:NSMakeRange(from, lines.count - from)] componentsJoinedByString:@"\n"];
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    __block NSUInteger next = 0;
+    [keep enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *__unused stop) {
+        if (out.count && i != next) [out addObject:@"…"];
+        [out addObject:lines[i]];
+        next = i + 1;
+    }];
+    // A very noisy log: the last matches are the ones that ended the build.
+    if (out.count > 300) [out removeObjectsInRange:NSMakeRange(0, out.count - 300)];
+    return [out componentsJoinedByString:@"\n"];
+}
+
+// Opens the errors of a failed run over whatever is on screen.
+static void WQBuildShowErrors(NSString *repo, NSNumber *run, NSUInteger tries)
+{
+    UIViewController *top = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.isKeyWindow) top = window.rootViewController;
+    }
+    if (!top) {
+        // Just launched by the tap: wait for the window.
+        if (tries < 20) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)), dispatch_get_main_queue(), ^{
+            WQBuildShowErrors(repo, run, tries + 1);
+        });
+        return;
+    }
+    while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) top = top.presentedViewController;
+
+    UIViewController *page = [UIViewController new];
+    page.title = @"Build Errors";
+    UITextView *text = [UITextView new];
+    text.editable = NO;
+    text.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    text.text = @"Loading…";
+    page.view = text;
+    UINavigationController *window = [[UINavigationController alloc] initWithRootViewController:page];
+    __weak UINavigationController *weakWindow = window;
+    page.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose
+        primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
+            [weakWindow dismissViewControllerAnimated:YES completion:nil];
+        }]];
+    [top presentViewController:window animated:YES completion:nil];
+
+    __weak UIViewController *weakPage = page;
+    NSString *api = [@"/repos/" stringByAppendingString:repo];
+    WQGHSend(@"GET", [NSString stringWithFormat:@"%@/actions/runs/%@/jobs?per_page=100", api, run], nil, NO, ^(id all, NSString *e1) {
+        NSDictionary *bad = nil;
+        for (NSDictionary *job in [all isKindOfClass:NSDictionary.class] ? all[@"jobs"] : @[])
+            if (!bad && ([job[@"conclusion"] isEqual:@"failure"] || [job[@"conclusion"] isEqual:@"timed_out"])) bad = job;
+        if (!bad) { text.text = e1 ?: @"No failed job was found."; return; }
+        NSString *address = [NSString stringWithFormat:@"https://api.github.com%@/actions/jobs/%@/logs", api, bad[@"id"]];
+        WQGHDownload(address, @"application/vnd.github+json", @"build-log.txt", ^(NSURL *file, NSString *failed) {
+            NSString *log = file ? [NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:NULL] : nil;
+            text.text = log ? WQBuildErrorLines(log) : failed ?: @"The log could not be read.";
+            if (!file) return;
+            weakPage.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Full Log"
+                primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) { if (weakPage) WQGHShare(weakPage, file); }]];
+        });
+    });
+}
+
 @interface WQBuildAlerts : NSObject <UNUserNotificationCenterDelegate>
 @end
 @implementation WQBuildAlerts
@@ -1772,14 +1853,36 @@ static void WQApplyShowChange(UIViewController *from, NSDictionary *ready, NSDic
 {
     done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
 }
+- (void)userNotificationCenter:(UNUserNotificationCenter *)__unused center didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))done
+{
+    NSDictionary *info = response.notification.request.content.userInfo;
+    NSString *repo = info[@"repo"];
+    NSNumber *run = info[@"run"];
+    if (repo && run && [response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier])
+        dispatch_async(dispatch_get_main_queue(), ^{ WQBuildShowErrors(repo, run, 0); });
+    done();
+}
 @end
 
-static void WQBuildNotify(NSString *title, NSString *body, NSString *sha)
+// Set at launch, so a tap that starts the app is still delivered.
+__attribute__((constructor)) static void WQBuildListen(void)
+{
+    static WQBuildAlerts *alerts;
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:nil
+        usingBlock:^(NSNotification *__unused note) {
+        alerts = [WQBuildAlerts new];
+        UNUserNotificationCenter.currentNotificationCenter.delegate = alerts;
+    }];
+}
+
+static void WQBuildNotify(NSString *title, NSString *body, NSString *sha, NSDictionary *info)
 {
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
     content.title = title;
     content.body = body;
     content.sound = UNNotificationSound.defaultSound;
+    if (info) content.userInfo = info;
     [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:
         [UNNotificationRequest requestWithIdentifier:sha content:content trigger:nil] withCompletionHandler:nil];
 }
@@ -1835,10 +1938,12 @@ static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, NSUInt
         BOOL over = listed && [latest[@"status"] isEqual:@"completed"];
         // About 3 minutes without the run, or about an hour in total.
         BOOL none = runs && !listed && polls >= 12;
-        if (over) WQBuildNotify(@"Build finished", [NSString stringWithFormat:@"%@ #%@: %@",
-            latest[@"name"], latest[@"run_number"], latest[@"conclusion"]], repo);
-        else if (none) WQBuildNotify(@"No build started", repo, repo);
-        else if (polls >= 240) WQBuildNotify(@"Stopped watching the build", repo, repo);
+        BOOL bad = [latest[@"conclusion"] isEqual:@"failure"] || [latest[@"conclusion"] isEqual:@"timed_out"];
+        if (over) WQBuildNotify(bad ? @"Build failed" : @"Build finished", [NSString stringWithFormat:@"%@ #%@: %@%@",
+            latest[@"name"], latest[@"run_number"], latest[@"conclusion"], bad ? @". Tap to see the errors." : @""], repo,
+            bad ? @{@"repo": repo, @"run": latest[@"id"]} : nil);
+        else if (none) WQBuildNotify(@"No build started", repo, repo, nil);
+        else if (polls >= 240) WQBuildNotify(@"Stopped watching the build", repo, repo, nil);
         else {
             WQBuildStayAwake();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1855,10 +1960,7 @@ static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, NSUInt
 static void WQBuildOffer(UIViewController *from, NSString *repo, NSString *sha)
 {
     WQGHChoose(from, @"Notify you when the build finishes?", @[WQGHChoice(@"Notify Me", ^{
-        static WQBuildAlerts *alerts;
-        if (!alerts) alerts = [WQBuildAlerts new];
         UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-        center.delegate = alerts;
         [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
                               completionHandler:^(BOOL granted, NSError *__unused error) {
             dispatch_async(dispatch_get_main_queue(), ^{
