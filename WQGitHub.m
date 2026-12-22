@@ -6,6 +6,7 @@
 //
 
 #import "WQGitHub.h"
+#import "WQPatch.h"
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -1176,6 +1177,220 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 }
 
 @end
+
+// Applying a .patch or .diff file as one commit. Everything is checked before
+// Apply is offered, and Apply commits exactly what was checked.
+
+static void WQPatchStep(NSDictionary *job, NSUInteger index, void (^done)(NSString *problem));
+
+// What is at path now, counting the sections already applied; nil if nothing.
+static NSDictionary *WQPatchAt(NSDictionary *job, NSString *path)
+{
+    id changed = job[@"result"][path];
+    if (changed) return changed == NSNull.null ? nil : changed;
+    return job[@"tree"][path];
+}
+
+static BOOL WQPatchFree(NSDictionary *job, NSString *path)
+{
+    if (WQPatchAt(job, path)) return NO;
+    NSString *inside = [path stringByAppendingString:@"/"];
+    for (NSDictionary *all in @[job[@"tree"], job[@"result"]])
+        for (NSString *key in all)
+            if ([key hasPrefix:inside] && WQPatchAt(job, key)) return NO;
+    for (NSString *up = path.stringByDeletingLastPathComponent; up.length; up = up.stringByDeletingLastPathComponent)
+        if (WQPatchAt(job, up)) return NO;
+    return YES;
+}
+
+static void WQPatchStore(NSDictionary *job, NSUInteger index, NSDictionary *source, NSString *text, void (^done)(NSString *))
+{
+    NSDictionary *file = job[@"files"][index];
+    NSString *old = file[@"old"], *fresh = file[@"new"], *out = nil;
+    if ([file[@"hunks"] count]) {
+        NSString *problem = nil;
+        out = WQPatchApply(text ?: @"", file, &problem);
+        if (!out) { done([NSString stringWithFormat:@"%@: %@", old ?: fresh, problem]); return; }
+        if (!fresh && out.length) { done([old stringByAppendingString:@": the file has more in it than the patch deletes."]); return; }
+    }
+    if (old && ![old isEqualToString:fresh]) ((NSMutableDictionary *)job[@"result"])[old] = NSNull.null;
+    if (fresh) {
+        NSMutableDictionary *made = [NSMutableDictionary dictionary];
+        made[@"mode"] = file[@"mode"] ?: source[@"mode"] ?: @"100644";
+        if (out) made[@"content"] = out;
+        else if (source[@"content"]) made[@"content"] = source[@"content"];
+        else if (source[@"sha"]) made[@"sha"] = source[@"sha"];
+        else made[@"content"] = @"";
+        ((NSMutableDictionary *)job[@"result"])[fresh] = made;
+    }
+    WQPatchStep(job, index + 1, done);
+}
+
+static void WQPatchStep(NSDictionary *job, NSUInteger index, void (^done)(NSString *problem))
+{
+    if (index >= [job[@"files"] count]) { done(nil); return; }
+    NSDictionary *file = job[@"files"][index];
+    NSString *old = file[@"old"], *fresh = file[@"new"];
+    NSDictionary *source = old ? WQPatchAt(job, old) : nil;
+    if (old && !source) { done([old stringByAppendingString:@" is not in this branch."]); return; }
+    if (source && !([source[@"mode"] isEqual:@"100644"] || [source[@"mode"] isEqual:@"100755"])) {
+        done([old stringByAppendingString:@" is a link or submodule."]);
+        return;
+    }
+    if (fresh && ![fresh isEqualToString:old] && !WQPatchFree(job, fresh)) {
+        done([fresh stringByAppendingString:@" already exists, or a file is where a folder must be."]);
+        return;
+    }
+    if (!source || ![file[@"hunks"] count] || source[@"content"]) {
+        WQPatchStore(job, index, source, source[@"content"], done);
+        return;
+    }
+    WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/git/blobs/%@", job[@"repo"], source[@"sha"]], nil, YES,
+        ^(id data, NSString *error) {
+        if (error) { done(error); return; }
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!text) { done([old stringByAppendingString:@" is not a text file."]); return; }
+        WQPatchStore(job, index, source, text, done);
+    });
+}
+
+static void WQPatchPrepare(NSString *repo, NSString *branch, NSArray *files,
+    void (^done)(NSDictionary *ready, NSString *problem))
+{
+    NSString *git = [NSString stringWithFormat:@"/repos/%@/git", repo];
+    WQGHSend(@"GET", [NSString stringWithFormat:@"%@/ref/heads/%@", git, WQGHEscape(branch)], nil, NO, ^(id head, NSString *e1) {
+        if (e1) { done(nil, e1); return; }
+        NSString *parent = head[@"object"][@"sha"];
+        WQGHSend(@"GET", [NSString stringWithFormat:@"%@/commits/%@", git, parent], nil, NO, ^(id commit, NSString *e2) {
+            if (e2) { done(nil, e2); return; }
+            NSString *base = commit[@"tree"][@"sha"];
+            WQGHSend(@"GET", [NSString stringWithFormat:@"%@/trees/%@?recursive=1", git, base], nil, NO, ^(id tree, NSString *e3) {
+                if (e3) { done(nil, e3); return; }
+                if ([tree[@"truncated"] boolValue]) { done(nil, @"This repository is too large to change here."); return; }
+                NSMutableDictionary *existing = [NSMutableDictionary dictionary];
+                for (NSDictionary *entry in tree[@"tree"])
+                    if (![entry[@"type"] isEqualToString:@"tree"]) existing[entry[@"path"]] = entry;
+                NSDictionary *job = @{@"repo": repo, @"files": files, @"tree": existing, @"result": [NSMutableDictionary dictionary]};
+                WQPatchStep(job, 0, ^(NSString *problem) {
+                    if (problem) { done(nil, problem); return; }
+                    NSMutableArray *changes = [NSMutableArray array];
+                    NSDictionary *result = job[@"result"];
+                    for (NSString *path in result) {
+                        id made = result[path];
+                        if (made == NSNull.null) {
+                            if (existing[path]) [changes addObject:WQGHEntry(path, existing[path], NSNull.null)];
+                            continue;
+                        }
+                        NSMutableDictionary *entry = [made mutableCopy];
+                        entry[@"path"] = path;
+                        entry[@"type"] = @"blob";
+                        [changes addObject:entry];
+                    }
+                    if (!changes.count) { done(nil, @"Nothing to change."); return; }
+                    done(@{@"git": git, @"branch": branch, @"parent": parent, @"base": base, @"changes": changes}, nil);
+                });
+            });
+        });
+    });
+}
+
+// Never forced: if the branch moved since the check, GitHub refuses.
+static void WQPatchCommit(NSDictionary *ready, NSString *message, void (^done)(NSString *problem))
+{
+    NSString *git = ready[@"git"];
+    WQGHSend(@"POST", [git stringByAppendingString:@"/trees"], @{@"base_tree": ready[@"base"], @"tree": ready[@"changes"]}, NO,
+        ^(id tree, NSString *e1) {
+        if (e1) { done(e1); return; }
+        WQGHSend(@"POST", [git stringByAppendingString:@"/commits"],
+            @{@"message": message, @"tree": tree[@"sha"], @"parents": @[ready[@"parent"]]}, NO, ^(id commit, NSString *e2) {
+            if (e2) { done(e2); return; }
+            WQGHSend(@"PATCH", [NSString stringWithFormat:@"%@/refs/heads/%@", git, WQGHEscape(ready[@"branch"])],
+                @{@"sha": commit[@"sha"]}, NO, ^(id __unused r, NSString *e3) { done(e3); });
+        });
+    });
+}
+
+static void WQPatchReview(UIViewController *from, NSString *repo, NSString *branch, NSString *name, NSString *patch, NSArray *files)
+{
+    __block NSDictionary *ready = nil;
+    __block BOOL used = NO;
+    WQGHPush(from, @"Review Patch", ^(WQGHRows done) {
+        WQPatchPrepare(repo, branch, files, ^(NSDictionary *checked, NSString *problem) {
+            ready = checked;
+            NSMutableArray *rows = [NSMutableArray array];
+            NSString *where = [NSString stringWithFormat:@"%@@%@", repo, branch];
+            if (checked && !used) [rows addObject:WQGHRow(@"Apply as One Commit", where, ^(UIViewController *list) {
+                WQGHChoose(list, [NSString stringWithFormat:@"Commit %@ to %@?", name, where], @[WQGHChoice(@"Apply", ^{
+                    if (used) return;
+                    used = YES;
+                    list.view.userInteractionEnabled = NO;
+                    WQPatchCommit(ready, [@"Apply " stringByAppendingString:name], ^(NSString *error) {
+                        list.view.userInteractionEnabled = YES;
+                        if (error) { used = NO; WQGHTell(list, error); }
+                        else WQGHTell(list, @"Committed.");
+                        [(WQGitHubList *)list load];
+                    });
+                })]);
+            })];
+            if (problem) [rows addObject:WQGHRow(@"Cannot Apply", problem, ^(UIViewController *list) { WQGHTell(list, problem); })];
+            [rows addObject:WQGHRow(@"Read the Whole Patch", name, ^(UIViewController *list) { WQGHShowText(list, name, patch); })];
+            for (NSDictionary *file in files) {
+                NSString *old = file[@"old"], *fresh = file[@"new"];
+                NSString *what = !old ? @"New file" : !fresh ? @"Deleted" : [old isEqualToString:fresh] ? @"Changed"
+                    : [@"Moved from " stringByAppendingString:old];
+                NSString *low = (fresh ?: old).lowercaseString;
+                if ([low hasPrefix:@".github/"] || [@[@"sh", @"py", @"m", @"h", @"swift", @"plist"] containsObject:low.pathExtension])
+                    what = [what stringByAppendingString:@" · code or build file, read it"];
+                [rows addObject:WQGHRow(fresh ?: old, what, ^(UIViewController *list) { WQGHShowText(list, name, patch); })];
+            }
+            done(rows, nil);
+        });
+    });
+}
+
+void wq_github_open_patch(UIViewController *from, NSURL *url)
+{
+    if (!from) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:url error:NULL];
+    NSData *data = [handle readDataOfLength:2 * 1024 * 1024 + 1];
+    [handle closeFile];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    NSString *patch = data.length <= 2 * 1024 * 1024 ? [[NSString alloc] initWithData:data ?: [NSData data] encoding:NSUTF8StringEncoding] : nil;
+    NSString *problem = @"The patch is over 2 MB or is not text.";
+    NSArray *files = patch ? WQPatchParse(patch, &problem) : nil;
+    if (files.count > 200) { files = nil; problem = @"The patch changes more than 200 files."; }
+    if (!files) { WQGHTell(from, problem); return; }
+    NSString *name = url.lastPathComponent;
+
+    WQGitHubList *repos = [[WQGitHubList alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    repos.title = @"Apply Patch To";
+    repos.loader = ^(WQGHRows done) {
+        WQGHSend(@"GET", @"/user/repos?per_page=100&sort=pushed", nil, NO, ^(id json, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            for (NSDictionary *repo in [json isKindOfClass:NSArray.class] ? json : @[]) {
+                NSString *full = repo[@"full_name"], *usual = repo[@"default_branch"];
+                [rows addObject:WQGHRow(full, usual, ^(UIViewController *list) {
+                    WQGHChoose(list, full, @[
+                        WQGHChoice([@"Branch " stringByAppendingString:usual], ^{ WQPatchReview(list, full, usual, name, patch, files); }),
+                        WQGHChoice(@"Another Branch", ^{
+                            WQGHPrompt(list, @"Branch", full, @"Check", ^(NSString *text) {
+                                if (text.length) WQPatchReview(list, full, text, name, patch, files);
+                            });
+                        })]);
+                })];
+            }
+            done(rows, error);
+        });
+    };
+    UINavigationController *window = [[UINavigationController alloc] initWithRootViewController:repos];
+    __weak UINavigationController *weakWindow = window;
+    repos.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose
+        primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
+            [weakWindow dismissViewControllerAnimated:YES completion:nil];
+        }]];
+    [from presentViewController:window animated:YES completion:nil];
+}
 
 UIViewController *wq_github_controller(void)
 {
