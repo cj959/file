@@ -5,7 +5,8 @@ Check an item only after its acceptance criteria are implemented, tested and ver
 - [ ] **1. Copy build failure details for Claude.** One button copies build errors, commit and changed files. Real data only, missing fields labelled, secrets redacted, size bounded, copy success or failure shown.
   - Done: code, host tests for the text.
   - Verified: macOS test suite and iOS build passed on `e99f08e`. Clipboard failure has a host test.
-  - Remaining: check on a device against a failed build.
+  - Added: the Actions tab and Build Result offer the notification's options on long-press (copy errors, see errors, export logs); job logs have Copy for Claude and Full Log buttons. Not yet compiled or tested.
+  - Remaining: macOS test suite and iOS build for the added menus, then check on a device against a failed build.
 - [ ] **2. Copy patch rejection details for Claude.** Same rules; the real reason plus current file path and line context.
   - Done: code, host tests for the text.
   - Fixed: redaction no longer blanks calls such as `token = WQGHToken()` in patch context. `WQReportTests` pass on Linux (GNUstep).
