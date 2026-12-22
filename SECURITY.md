@@ -22,14 +22,9 @@ Please give the maintainer a chance to release a fix before publishing details.
 Use a fine-grained token limited to the repositories you need.
 
 - Browsing and reading: Contents, read-only.
-- Committing from the app or through remote control: Contents, read and write.
+- Committing from the app: Contents, read and write.
   Changing files under `.github/workflows` also needs Workflows, read and write.
 - Grant more (releases use Contents; forks, issues or other features may need
   their own permission) only if you use that feature.
 
 Removing the token in the app does not revoke it. Revoke it on GitHub.
-
-## Remote control
-
-Each request waits for Accept on the phone. The phone key must stay private;
-give an assistant only the ask key.
