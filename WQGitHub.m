@@ -2971,7 +2971,7 @@ static void WQPatchDetail(UIViewController *from, NSString *repo, NSString *sha)
 }
 
 // Records patches applied before this device kept a history, or from another one.
-static void WQPatchFind(UIViewController *list, NSString *repo, NSString *branch)
+static void WQPatchFindEarlier(UIViewController *list, NSString *repo, NSString *branch)
 {
     WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/commits?sha=%@&per_page=100", repo,
         [branch stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet]], nil, NO,
@@ -2997,7 +2997,7 @@ static void WQPatchList(UIViewController *from, NSString *repo, NSString *branch
     WQGHPush(from, @"Patch History", ^(WQGHRows done) {
         NSMutableArray *rows = [NSMutableArray arrayWithObject:WQGHRow(@"Find Earlier Patches",
             [@"Search the last 100 commits of " stringByAppendingString:branch],
-            ^(UIViewController *list) { WQPatchFind(list, repo, branch); })];
+            ^(UIViewController *list) { WQPatchFindEarlier(list, repo, branch); })];
         for (NSDictionary *entry in WQPatchHistory()) {
             if (![entry[@"repo"] isEqual:repo]) continue;
             NSString *sha = entry[@"commit"];
