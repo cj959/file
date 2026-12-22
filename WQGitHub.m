@@ -213,6 +213,8 @@ static NSMutableDictionary *WQGHStaged(NSString *repo, NSString *branch)
 // Text viewer and editor. Save commits or stages; a commit is refused if the file changed on GitHub.
 @interface WQGitHubEditor : UIViewController
 @property (nonatomic, copy) NSString *repo, *branch, *path, *sha;
+- (BOOL)unsaved;
+- (void)leave;
 @end
 
 @implementation WQGitHubEditor {
@@ -301,15 +303,62 @@ static NSMutableDictionary *WQGHStaged(NSString *repo, NSString *branch)
     });
 }
 
+- (BOOL)unsaved
+{
+    return _original && ![_original isEqualToString:_text.text];
+}
+
 - (void)leave
 {
-    if (!_original || [_original isEqualToString:_text.text]) { [self.navigationController popViewControllerAnimated:YES]; return; }
+    if (!self.unsaved) { [self.navigationController popViewControllerAnimated:YES]; return; }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Discard changes?" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Keep Editing" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Discard" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *__unused a) {
         [self.navigationController popViewControllerAnimated:YES];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end
+
+// The window My Repos and the share sheet open in. Swiping it down closes it,
+// except while a change is being written or an editor has unsaved text.
+@interface WQGitHubWindow : UINavigationController <UIAdaptivePresentationControllerDelegate>
+@end
+
+@implementation WQGitHubWindow
+
+- (void)viewWillAppear:(BOOL)animated
+{
+    [super viewWillAppear:animated];
+    self.presentationController.delegate = self;
+}
+
+// Committing, applying and uploading switch touches off while they run.
+- (BOOL)wq_isWriting
+{
+    return !self.view.userInteractionEnabled || !self.topViewController.view.userInteractionEnabled;
+}
+
+- (WQGitHubEditor *)wq_unsavedEditor
+{
+    for (UIViewController *page in self.viewControllers)
+        if ([page isKindOfClass:WQGitHubEditor.class] && ((WQGitHubEditor *)page).unsaved) return (WQGitHubEditor *)page;
+    return nil;
+}
+
+- (BOOL)presentationControllerShouldDismiss:(UIPresentationController *)presentationController
+{
+    return !self.wq_isWriting && !self.wq_unsavedEditor;
+}
+
+// A refused swipe over unsaved text asks, the same as Close does.
+- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)presentationController
+{
+    WQGitHubEditor *editor = self.wq_unsavedEditor;
+    if (self.wq_isWriting || !editor || self.presentedViewController) return;
+    [self popToViewController:editor animated:NO];
+    [editor leave];
 }
 
 @end
@@ -2456,7 +2505,7 @@ static void WQApplyPickRepo(UIViewController *from, NSString *title, void (^next
             done(rows, error);
         });
     };
-    UINavigationController *window = [[UINavigationController alloc] initWithRootViewController:repos];
+    UINavigationController *window = [[WQGitHubWindow alloc] initWithRootViewController:repos];
     __weak UINavigationController *weakWindow = window;
     repos.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose
         primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) {
@@ -2598,7 +2647,6 @@ void wq_github_open_shared(UIViewController *from, NSURL *url, void (^inspector)
 UIViewController *wq_github_controller(void)
 {
     WQGitHubController *root = [[WQGitHubController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    UINavigationController *window = [[UINavigationController alloc] initWithRootViewController:root];
-    window.modalPresentationStyle = UIModalPresentationFullScreen;
+    UINavigationController *window = [[WQGitHubWindow alloc] initWithRootViewController:root];
     return window;
 }
