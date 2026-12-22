@@ -13,14 +13,14 @@ export default {
 };
 
 export class Room {
-  constructor() { this.queue = []; this.wake = null; this.results = new Map(); this.waiting = new Map(); this.clients = {}; this.blocked = new Set(); this.phone = 0; }
+  constructor() { this.queue = []; this.wake = null; this.results = new Map(); this.waiting = new Map(); this.phone = 0; }
   wait(set, ms = 25000) { return new Promise(r => { const t = setTimeout(r, ms); set(v => { clearTimeout(t); r(v); }); }); }
   async fetch(req) {
     const url = new URL(req.url), path = url.pathname, json = x => Response.json(x);
     if (path === "/poll") {
       this.phone = Date.now();
       if (!this.queue.length) await this.wait(f => (this.wake = f));
-      return json({ commands: this.queue.splice(0), clients: this.clients, blocked: [...this.blocked] });
+      return json({ commands: this.queue.splice(0) });
     }
     if (path === "/result") {
       const { id, result } = await req.json();
@@ -29,16 +29,8 @@ export class Room {
       this.waiting.get(id)?.(result);
       return json({ ok: true });
     }
-    if (path === "/kick") {
-      const { name, block } = await req.json();
-      block ? this.blocked.add(name) : this.blocked.delete(name);
-      return json({ ok: true });
-    }
-    const name = req.headers.get("X-Client") || "unnamed";
-    if (this.blocked.has(name)) return new Response("kicked", { status: 403 });
-    this.clients[name] = Date.now();
     if (path === "/status") return json({ phoneSecondsAgo: this.phone ? (Date.now() - this.phone) / 1000 : null });
-    if (path === "/fetch") { const id = url.searchParams.get("id"); return json({ id, result: this.results.get(id) ?? null }); }
+    if (path === "/fetch") { const id = url.searchParams.get("id"); const result = this.results.get(id) ?? null; this.results.delete(id); return json({ id, result }); }
     if (path === "/cmd" && req.method === "POST") {
       const id = crypto.randomUUID();
       const done = this.wait(f => this.waiting.set(id, f));
@@ -46,6 +38,7 @@ export class Room {
       this.wake?.();
       const result = await done;
       this.waiting.delete(id);
+      if (result) this.results.delete(id);
       return json({ id, result: result ?? null });
     }
     return new Response("not found", { status: 404 });
