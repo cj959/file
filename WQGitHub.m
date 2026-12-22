@@ -759,6 +759,35 @@ static void WQGHShowPull(UIViewController *from, NSString *repo, NSNumber *numbe
     });
 }
 
+// A pull request into target from branch of repo: pick the base, then a title.
+static void WQGHNewPull(UIViewController *list, NSString *target, NSString *repo, NSString *branch)
+{
+    NSString *api = [@"/repos/" stringByAppendingString:target];
+    BOOL across = ![target isEqualToString:repo];
+    // Across repositories GitHub wants "owner:branch".
+    NSString *head = across ? [NSString stringWithFormat:@"%@:%@", repo.pathComponents.firstObject, branch] : branch;
+    WQGHPush(list, across ? target : @"Merge Into", ^(WQGHRows picked) {
+        WQGHPages([api stringByAppendingString:@"/branches?per_page=100"], nil, 1, [NSMutableArray array], ^(id all, NSString *e) {
+            NSMutableArray *bases = [NSMutableArray array];
+            for (NSDictionary *item in all) {
+                NSString *base = item[@"name"];
+                if (!across && [base isEqualToString:branch]) continue;
+                [bases addObject:WQGHRow(base, @"", ^(UIViewController *chooser) {
+                    WQGHPrompt(chooser, @"Pull Request Title", [NSString stringWithFormat:@"%@ into %@:%@", head, target, base], @"Create", ^(NSString *title) {
+                        WQGHSend(@"POST", [api stringByAppendingString:@"/pulls"],
+                            @{@"title": title, @"head": head, @"base": base}, NO, ^(id made, NSString *failed) {
+                                if (failed) { WQGHTell(chooser, failed); return; }
+                                [chooser.navigationController popViewControllerAnimated:NO];
+                                WQGHShowPull(list, target, made[@"number"]);
+                            });
+                    });
+                })];
+            }
+            picked(bases, e);
+        });
+    });
+}
+
 // Open pull requests, and a new one from the branch on screen.
 static void WQGHShowPulls(UIViewController *from, NSString *repo, NSString *branch)
 {
@@ -767,25 +796,15 @@ static void WQGHShowPulls(UIViewController *from, NSString *repo, NSString *bran
         WQGHPages([api stringByAppendingString:@"/pulls?state=open&per_page=100"], nil, 1, [NSMutableArray array], ^(id json, NSString *error) {
             NSMutableArray *rows = [NSMutableArray array];
             [rows addObject:WQGHRow([@"New Pull Request from " stringByAppendingString:branch], @"", ^(UIViewController *list) {
-                WQGHPush(list, @"Merge Into", ^(WQGHRows picked) {
-                    WQGHPages([api stringByAppendingString:@"/branches?per_page=100"], nil, 1, [NSMutableArray array], ^(id all, NSString *e) {
-                        NSMutableArray *bases = [NSMutableArray array];
-                        for (NSDictionary *item in all) {
-                            NSString *base = item[@"name"];
-                            if ([base isEqualToString:branch]) continue;
-                            [bases addObject:WQGHRow(base, @"", ^(UIViewController *chooser) {
-                                WQGHPrompt(chooser, @"Pull Request Title", [NSString stringWithFormat:@"%@ into %@", branch, base], @"Create", ^(NSString *title) {
-                                    WQGHSend(@"POST", [api stringByAppendingString:@"/pulls"],
-                                        @{@"title": title, @"head": branch, @"base": base}, NO, ^(id made, NSString *failed) {
-                                            if (failed) { WQGHTell(chooser, failed); return; }
-                                            [chooser.navigationController popViewControllerAnimated:NO];
-                                            WQGHShowPull(list, repo, made[@"number"]);
-                                        });
-                                });
-                            })];
-                        }
-                        picked(bases, e);
-                    });
+                WQGHNewPull(list, repo, repo, branch);
+            })];
+            // A fork can also send this branch to the repository it came from.
+            [rows addObject:WQGHRow(@"New Pull Request to Original Repo", @"For forks", ^(UIViewController *list) {
+                WQGHSend(@"GET", api, nil, NO, ^(id info, NSString *e) {
+                    NSDictionary *parent = [info isKindOfClass:NSDictionary.class] ? info[@"parent"] : nil;
+                    NSString *target = [parent isKindOfClass:NSDictionary.class] ? WQGHText(parent[@"full_name"]) : @"";
+                    if (!target.length) { WQGHTell(list, e ?: @"This repository is not a fork."); return; }
+                    WQGHNewPull(list, target, repo, branch);
                 });
             })];
             for (NSDictionary *pull in json) {
