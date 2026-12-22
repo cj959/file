@@ -695,6 +695,111 @@ static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch
     });
 }
 
+// One pull request: read it, then merge or close it.
+static void WQGHShowPull(UIViewController *from, NSString *repo, NSNumber *number)
+{
+    NSString *api = [NSString stringWithFormat:@"/repos/%@/pulls/%@", repo, number];
+    WQGHPush(from, [NSString stringWithFormat:@"#%@", number], ^(WQGHRows done) {
+        WQGHSend(@"GET", api, nil, NO, ^(id pull, NSString *error) {
+            if (error || ![pull isKindOfClass:NSDictionary.class]) { done(@[], error ?: @"Unexpected answer."); return; }
+            NSString *head = WQGHText(pull[@"head"][@"label"]), *base = WQGHText(pull[@"base"][@"ref"]);
+            NSString *sha = pull[@"head"][@"sha"];
+            BOOL open = [pull[@"state"] isEqual:@"open"];
+            BOOL merged = [pull[@"merged"] isEqual:@YES];
+            // GitHub works this out in the background: null means not known yet.
+            NSString *state = merged ? @"Merged" : !open ? @"Closed"
+                : [pull[@"mergeable"] isEqual:@NO] ? @"Has conflicts"
+                : [pull[@"mergeable"] isEqual:@YES] ? @"Can be merged" : @"Checking. Open again in a moment.";
+            if (open && [pull[@"draft"] isEqual:@YES]) state = @"Draft";
+            NSMutableArray *rows = [NSMutableArray array];
+            [rows addObject:WQGHRow(WQGHText(pull[@"title"]), [NSString stringWithFormat:@"%@ into %@ · %@", head, base, state], ^(UIViewController *list) {
+                NSString *body = WQGHText(pull[@"body"]);
+                WQGHShowText(list, @"Description", body.length ? body : @"(no description)");
+            })];
+            [rows addObject:WQGHRow(@"View Changes", [NSString stringWithFormat:@"%@ file(s), +%@ -%@",
+                pull[@"changed_files"], pull[@"additions"], pull[@"deletions"]], ^(UIViewController *list) {
+                WQGHPages([api stringByAppendingString:@"/files?per_page=100"], nil, 1, [NSMutableArray array], ^(id files, NSString *e) {
+                    if (e) { WQGHTell(list, e); return; }
+                    NSMutableString *out = [NSMutableString string];
+                    for (NSDictionary *f in files) {
+                        NSString *patch = WQGHText(f[@"patch"]);
+                        [out appendFormat:@"=== %@ (%@)\n%@\n\n", f[@"filename"], f[@"status"],
+                            patch.length ? patch : @"(no text diff: binary, too large or only renamed)"];
+                    }
+                    if ([files count] < [pull[@"changed_files"] unsignedIntegerValue]) [out appendString:@"More files are not shown."];
+                    WQGHShowText(list, @"Changes", out);
+                });
+            })];
+            if (open) {
+                void (^merge)(UIViewController *, NSString *, NSString *) = ^(UIViewController *list, NSString *title, NSString *method) {
+                    WQGHChoose(list, [NSString stringWithFormat:@"%@ #%@ into %@?", title, number, base], @[WQGHChoice(title, ^{
+                        // sha: refused if the branch got new commits since this screen loaded.
+                        WQGHSend(@"PUT", [api stringByAppendingString:@"/merge"], @{@"sha": sha, @"merge_method": method}, NO,
+                            ^(id __unused r, NSString *e) {
+                                if (e) WQGHTell(list, e);
+                                else { WQGHTell(list, @"Merged."); [(WQGitHubList *)list load]; }
+                            });
+                    })]);
+                };
+                [rows addObject:WQGHRow(@"Merge…", @"", ^(UIViewController *list) {
+                    WQGHChoose(list, @"Merge", @[WQGHChoice(@"Merge Commit", ^{ merge(list, @"Merge", @"merge"); }),
+                        WQGHChoice(@"Squash and Merge", ^{ merge(list, @"Squash and Merge", @"squash"); }),
+                        WQGHChoice(@"Rebase and Merge", ^{ merge(list, @"Rebase and Merge", @"rebase"); })]);
+                })];
+                [rows addObject:WQGHRow(@"Close Without Merging", @"", ^(UIViewController *list) {
+                    WQGHChoose(list, [NSString stringWithFormat:@"Close #%@?", number], @[WQGHChoice(@"Close", ^{
+                        WQGHSend(@"PATCH", api, @{@"state": @"closed"}, NO, ^(id __unused r, NSString *e) {
+                            if (e) WQGHTell(list, e); else [(WQGitHubList *)list load];
+                        });
+                    })]);
+                })];
+            }
+            done(rows, nil);
+        });
+    });
+}
+
+// Open pull requests, and a new one from the branch on screen.
+static void WQGHShowPulls(UIViewController *from, NSString *repo, NSString *branch)
+{
+    NSString *api = [@"/repos/" stringByAppendingString:repo];
+    WQGHPush(from, @"Pull Requests", ^(WQGHRows done) {
+        WQGHPages([api stringByAppendingString:@"/pulls?state=open&per_page=100"], nil, 1, [NSMutableArray array], ^(id json, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            [rows addObject:WQGHRow([@"New Pull Request from " stringByAppendingString:branch], @"", ^(UIViewController *list) {
+                WQGHPush(list, @"Merge Into", ^(WQGHRows picked) {
+                    WQGHPages([api stringByAppendingString:@"/branches?per_page=100"], nil, 1, [NSMutableArray array], ^(id all, NSString *e) {
+                        NSMutableArray *bases = [NSMutableArray array];
+                        for (NSDictionary *item in all) {
+                            NSString *base = item[@"name"];
+                            if ([base isEqualToString:branch]) continue;
+                            [bases addObject:WQGHRow(base, @"", ^(UIViewController *chooser) {
+                                WQGHPrompt(chooser, @"Pull Request Title", [NSString stringWithFormat:@"%@ into %@", branch, base], @"Create", ^(NSString *title) {
+                                    WQGHSend(@"POST", [api stringByAppendingString:@"/pulls"],
+                                        @{@"title": title, @"head": branch, @"base": base}, NO, ^(id made, NSString *failed) {
+                                            if (failed) { WQGHTell(chooser, failed); return; }
+                                            [chooser.navigationController popViewControllerAnimated:NO];
+                                            WQGHShowPull(list, repo, made[@"number"]);
+                                        });
+                                });
+                            })];
+                        }
+                        picked(bases, e);
+                    });
+                });
+            })];
+            for (NSDictionary *pull in json) {
+                NSNumber *number = pull[@"number"];
+                [rows addObject:WQGHRow(WQGHText(pull[@"title"]), [NSString stringWithFormat:@"#%@ · %@ into %@", number,
+                    WQGHText(pull[@"head"][@"label"]), WQGHText(pull[@"base"][@"ref"])], ^(UIViewController *list) {
+                    WQGHShowPull(list, repo, number);
+                })];
+            }
+            done(rows, error);
+        });
+    });
+}
+
 static void WQGHPrompt(UIViewController *from, NSString *title, NSString *message, NSString *button, void (^done)(NSString *text))
 {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
@@ -1342,6 +1447,7 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
                 [weakSelf.branch stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet]],
                 @"application/vnd.github+json", [weakSelf.repo.lastPathComponent stringByAppendingString:@".zip"]);
         }),
+        item(@"Pull Requests", @"arrow.triangle.pull", ^{ WQGHShowPulls(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo, weakSelf.branch); })];
