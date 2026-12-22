@@ -2,8 +2,9 @@
 //  WQPatch.h
 //  WQ Files
 //
-//  Reads a unified diff (git diff, git format-patch or diff -u) and applies it
-//  to text. Strict: anything it does not fully understand, or that does not
+//  Reads a unified diff (git diff, git format-patch or diff -u), or search and
+//  replace blocks (docs/claude-patches.md) or a "*** Begin Patch" envelope, and
+//  applies it to text. Strict: anything it does not fully understand, or that does not
 //  match, is refused. Foundation only, so the host tests can run it.
 //
 #import <Foundation/Foundation.h>
@@ -76,6 +77,148 @@ static inline NSArray *WQPatchFail(NSString **problem, NSString *text)
     return nil;
 }
 
+static inline NSString *WQPatchTrimEnd(NSString *line)
+{
+    NSUInteger end = line.length;
+    NSCharacterSet *space = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    while (end && [space characterIsMember:[line characterAtIndex:end - 1]]) end--;
+    return [line substringToIndex:end];
+}
+
+// A change block without line numbers: rows marked ' ', '+' or '-' from *index
+// to the first other line. nil if it changes nothing or has no line to find.
+static inline NSDictionary *WQPatchLoose(NSArray *lines, NSUInteger *index, NSString *anchor)
+{
+    NSMutableArray *before = [NSMutableArray array], *after = [NSMutableArray array];
+    NSUInteger i = *index, blank = 0;
+    BOOL changed = NO;
+    for (; i < lines.count; i++) {
+        NSString *row = [lines objectAtIndex:i];
+        // An empty row is an empty context line, unless the block ends there.
+        if (!WQPatchTrimEnd(row).length && (!row.length || [row characterAtIndex:0] == '\r')) { blank++; continue; }
+        unichar mark = [row characterAtIndex:0];
+        if ((mark != ' ' && mark != '+' && mark != '-') || [WQPatchTrimEnd(row) isEqualToString:@"--"]
+            || (WQPatchStarts(row, @"--- ") && i + 1 < lines.count && WQPatchStarts([lines objectAtIndex:i + 1], @"+++ "))) break;
+        for (; blank; blank--) { [before addObject:@""]; [after addObject:@""]; }
+        if (mark != '+') [before addObject:[row substringFromIndex:1]];
+        if (mark != '-') [after addObject:[row substringFromIndex:1]];
+        if (mark != ' ') changed = YES;
+    }
+    *index = i;
+    if (!changed || (!before.count && !anchor.length)) return nil;
+    return [NSDictionary dictionaryWithObjectsAndKeys:@"1", @"search", before, @"old", after, @"new",
+        anchor.length ? anchor : @"", @"anchor", nil];
+}
+
+// *** Begin Patch / Add File / Update File / Delete File / Move to / End Patch.
+static inline NSArray *WQPatchEnvelope(NSArray *lines, NSString **problem)
+{
+    NSMutableArray *files = [NSMutableArray array];
+    NSMutableDictionary *file = nil;
+    BOOL inside = NO, ended = NO;
+    NSUInteger i = 0;
+    while (i < lines.count) {
+        NSString *mark = WQPatchTrimEnd([lines objectAtIndex:i]);
+        i++;
+        if ([mark isEqualToString:@"*** Begin Patch"]) { inside = YES; ended = NO; file = nil; continue; }
+        if (!inside) continue;
+        if ([mark isEqualToString:@"*** End Patch"]) { inside = NO; ended = YES; continue; }
+        if (WQPatchStarts(mark, @"*** Add File: ")) {
+            NSString *path = [mark substringFromIndex:14];
+            NSMutableArray *after = [NSMutableArray array];
+            for (; i < lines.count && WQPatchStarts([lines objectAtIndex:i], @"+"); i++)
+                [after addObject:[[lines objectAtIndex:i] substringFromIndex:1]];
+            NSDictionary *hunk = [NSDictionary dictionaryWithObjectsAndKeys:@"1", @"search", [NSArray array], @"old", after, @"new", nil];
+            file = [NSMutableDictionary dictionaryWithObjectsAndKeys:path, @"new", [NSMutableArray arrayWithObject:hunk], @"hunks", nil];
+            [files addObject:file];
+            file = nil;
+        } else if (WQPatchStarts(mark, @"*** Delete File: ")) {
+            [files addObject:[NSMutableDictionary dictionaryWithObjectsAndKeys:
+                [mark substringFromIndex:17], @"old", [NSMutableArray array], @"hunks", nil]];
+            file = nil;
+        } else if (WQPatchStarts(mark, @"*** Update File: ")) {
+            NSString *path = [mark substringFromIndex:17];
+            file = [NSMutableDictionary dictionaryWithObjectsAndKeys:path, @"old", path, @"new", [NSMutableArray array], @"hunks", nil];
+            [files addObject:file];
+        } else if (file && WQPatchStarts(mark, @"*** Move to: ")) {
+            [file setObject:[mark substringFromIndex:13] forKey:@"new"];
+        } else if (!mark.length || [mark isEqualToString:@"*** End of File"]) {
+            continue;
+        } else if (file) {
+            NSString *anchor = nil;
+            if (WQPatchStarts(mark, @"@@")) anchor = [[mark substringFromIndex:2] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            else i--;
+            NSUInteger from = i;
+            NSDictionary *hunk = WQPatchLoose(lines, &i, anchor);
+            if (!hunk) {
+                // Several "@@" lines may narrow down one block.
+                if (anchor && i == from) continue;
+                return WQPatchFail(problem, @"A change block is damaged.");
+            }
+            [[file objectForKey:@"hunks"] addObject:hunk];
+        } else {
+            return WQPatchFail(problem, @"A change block is damaged.");
+        }
+    }
+    // Without the last line the text may have been cut off.
+    if (!ended) return WQPatchFail(problem, @"The patch is cut short: *** End Patch is missing.");
+    if (!files.count) return WQPatchFail(problem, @"This file has no changes in it.");
+    for (NSDictionary *each in files) {
+        NSString *old = [each objectForKey:@"old"], *new_ = [each objectForKey:@"new"];
+        if ((old && !WQPatchGoodPath(old)) || (new_ && !WQPatchGoodPath(new_)))
+            return WQPatchFail(problem, @"The patch has an unsafe or unreadable file name.");
+    }
+    return files;
+}
+
+// Blocks that need no line numbers. Text around them is ignored.
+//   === path
+//   <<<<<<< SEARCH     (nothing to search for: a new file)
+//   =======
+//   >>>>>>> REPLACE
+static inline NSArray *WQPatchBlocks(NSArray *lines, NSString **problem)
+{
+    NSMutableArray *files = [NSMutableArray array];
+    NSMutableDictionary *byPath = [NSMutableDictionary dictionary];
+    NSMutableArray *before = nil, *after = nil;
+    NSString *path = nil;
+    int state = 0; // 0 outside, 1 in SEARCH, 2 in REPLACE
+    for (NSString *line in lines) {
+        NSString *mark = WQPatchTrimEnd(line);
+        if (state == 0) {
+            if (WQPatchStarts(mark, @"=== ")) {
+                path = [[mark substringFromIndex:4] stringByTrimmingCharactersInSet:
+                    [NSCharacterSet characterSetWithCharactersInString:@" `*"]];
+            } else if ([mark isEqualToString:@"<<<<<<< SEARCH"]) {
+                if (!path || !WQPatchGoodPath(path)) return WQPatchFail(problem, @"A block needs a \"=== path\" line before it.");
+                before = [NSMutableArray array];
+                after = [NSMutableArray array];
+                state = 1;
+            }
+        } else if (state == 1 && [mark isEqualToString:@"======="]) {
+            state = 2;
+        } else if (state == 2 && [mark isEqualToString:@">>>>>>> REPLACE"]) {
+            NSMutableDictionary *file = [byPath objectForKey:path];
+            if (!file) {
+                file = [NSMutableDictionary dictionaryWithObjectsAndKeys:[NSMutableArray array], @"hunks", path, @"new", nil];
+                if (before.count) [file setObject:path forKey:@"old"];
+                [byPath setObject:file forKey:path];
+                [files addObject:file];
+            } else if (!before.count || ![file objectForKey:@"old"]) {
+                return WQPatchFail(problem, [path stringByAppendingString:@": a new file takes one block only."]);
+            }
+            [[file objectForKey:@"hunks"] addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                @"1", @"search", before, @"old", after, @"new", nil]];
+            state = 0;
+        } else {
+            [(state == 1 ? before : after) addObject:line];
+        }
+    }
+    if (state) return WQPatchFail(problem, @"The last block is cut short.");
+    if (!files.count) return WQPatchFail(problem, @"This file has no changes in it.");
+    return files;
+}
+
 // nil with *problem set when the patch cannot be used.
 static inline NSArray *WQPatchParse(NSString *patch, NSString **problem)
 {
@@ -83,6 +226,11 @@ static inline NSArray *WQPatchParse(NSString *patch, NSString **problem)
     NSArray *lines = WQPatchLines(patch);
     NSMutableDictionary *file = nil;
     BOOL named = NO; // the current section already has its --- / +++ pair
+    for (NSString *line in lines) {
+        NSString *mark = WQPatchTrimEnd(line);
+        if ([mark isEqualToString:@"*** Begin Patch"]) return WQPatchEnvelope(lines, problem);
+        if ([mark isEqualToString:@"<<<<<<< SEARCH"]) return WQPatchBlocks(lines, problem);
+    }
     NSUInteger i = 0, count = lines.count;
     while (i < count) {
         NSString *line = [lines objectAtIndex:i];
@@ -120,6 +268,13 @@ static inline NSArray *WQPatchParse(NSString *patch, NSString **problem)
             if (old) [file setObject:old forKey:@"old"]; else [file setObject:@"1" forKey:@"added"];
             if (new_) [file setObject:new_ forKey:@"new"]; else [file setObject:@"1" forKey:@"gone"];
             i += 2;
+            continue;
+        } else if (named && [WQPatchTrimEnd(line) isEqualToString:@"@@"]) {
+            // A hand-written diff with no line numbers.
+            i++;
+            NSDictionary *hunk = WQPatchLoose(lines, &i, nil);
+            if (!hunk) return WQPatchFail(problem, @"A change block is damaged.");
+            [[file objectForKey:@"hunks"] addObject:hunk];
             continue;
         } else if (WQPatchStarts(line, @"@@ ")) {
             NSArray *words = [line componentsSeparatedByString:@" "];
@@ -191,6 +346,28 @@ static inline BOOL WQPatchMatches(NSArray *lines, NSArray *wanted, NSInteger at)
     return YES;
 }
 
+// Where the one match of wanted is: exact first, then ignoring spaces at line
+// ends. -1 if there is none, -2 if there is more than one.
+static inline NSInteger WQPatchFind(NSArray *lines, NSArray *wanted)
+{
+    for (int loose = 0; loose < 2; loose++) {
+        NSInteger found = -1;
+        for (NSInteger i = 0; i + (NSInteger)wanted.count <= (NSInteger)lines.count; i++) {
+            NSUInteger n = 0;
+            for (; n < wanted.count; n++) {
+                NSString *have = [lines objectAtIndex:(NSUInteger)i + n], *want = [wanted objectAtIndex:n];
+                if (loose) { have = WQPatchTrimEnd(have); want = WQPatchTrimEnd(want); }
+                if (![have isEqualToString:want]) break;
+            }
+            if (n < wanted.count) continue;
+            if (found >= 0) return -2;
+            found = i;
+        }
+        if (found >= 0) return found;
+    }
+    return -1;
+}
+
 // The text after the section's change blocks, or nil if any does not match.
 // A block may have moved, but then exactly one place must fit it.
 static inline NSString *WQPatchApply(NSString *text, NSDictionary *file, NSString **problem)
@@ -200,6 +377,36 @@ static inline NSString *WQPatchApply(NSString *text, NSDictionary *file, NSStrin
     NSInteger shift = 0, floor = 0;
     for (NSDictionary *hunk in [file objectForKey:@"hunks"]) {
         NSArray *old = [hunk objectForKey:@"old"], *new_ = [hunk objectForKey:@"new"];
+        if ([hunk objectForKey:@"search"]) {
+            NSString *anchor = [hunk objectForKey:@"anchor"];
+            NSInteger at = old.count ? WQPatchFind(lines, old) : (lines.count ? -1 : 0);
+            // Not one place by itself: take the first one after the "@@" line.
+            if (anchor.length && (at == -2 || !old.count)) {
+                NSString *want = [anchor stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                for (NSUInteger a = 0; a < lines.count; a++) {
+                    if (![[[lines objectAtIndex:a] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] isEqualToString:want]) continue;
+                    NSInteger after = (NSInteger)a + 1;
+                    if (!old.count) { at = after; break; }
+                    for (; after + (NSInteger)old.count <= (NSInteger)lines.count; after++)
+                        if (WQPatchMatches(lines, old, after)) { at = after; break; }
+                    break;
+                }
+            }
+            if (at < 0) {
+                if (problem) *problem = [NSString stringWithFormat:@"%@: %@",
+                    at == -2 ? @"These lines are in the file more than once" : @"These lines are not in the file",
+                    old.count ? [old objectAtIndex:0] : @"(empty search)"];
+                return nil;
+            }
+            // A file with CRLF line ends keeps them.
+            NSMutableArray *put = [NSMutableArray arrayWithArray:new_];
+            if (old.count && [[lines objectAtIndex:(NSUInteger)at] hasSuffix:@"\r"])
+                for (NSUInteger n = 0; n < put.count; n++)
+                    if (![[put objectAtIndex:n] hasSuffix:@"\r"])
+                        [put replaceObjectAtIndex:n withObject:[[put objectAtIndex:n] stringByAppendingString:@"\r"]];
+            [lines replaceObjectsInRange:NSMakeRange((NSUInteger)at, old.count) withObjectsFromArray:put];
+            continue;
+        }
         NSInteger start = [[hunk objectForKey:@"start"] integerValue];
         // With no old lines, "start" is the line the new ones follow.
         NSInteger at = (old.count ? start - 1 : start) + shift;

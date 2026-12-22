@@ -2186,6 +2186,14 @@ void wq_github_open_shared(UIViewController *from, NSURL *url, void (^inspector)
         else if (zip) WQApplyOpenZip(from, name, data);
         else WQApplyOpenOne(from, name, data);
     };
+    // A patch saved under another name, such as .txt.
+    NSString *text = !zip && data.length <= WQApplyMaxPatchBytes ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    NSString *ignored = nil;
+    if (text && WQPatchParse(text, &ignored)) {
+        WQGHChoose(from, name, @[WQGHChoice(@"Apply as Patch", ^{ WQApplyOpenPatch(from, url); }),
+            WQGHChoice(@"Add as a File", repository)]);
+        return;
+    }
     if (!zip) { repository(); return; }
     WQGHChoose(from, name, @[WQGHChoice(@"Add to a Repository", repository), WQGHChoice(@"Install as Inspector", inspector)]);
 }
