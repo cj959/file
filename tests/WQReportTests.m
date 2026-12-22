@@ -12,6 +12,14 @@ int main(void)
         assert(!Has(clean, @"ghp_") && !Has(clean, @"dXNl") && !Has(clean, @"hunter2") && !Has(clean, @"pa55") && !Has(clean, @"MIIE"));
         assert(Has(WQReportRedact(@"a.m:3: error: expected ';'"), @"a.m:3: error: expected ';'"));
 
+        for (NSString *code in [NSArray arrayWithObjects:@"NSString *token = WQGHToken();",
+                @"NSString *secret = [self readIt];", @"id password = nil;", nil])
+            assert([WQReportRedact(code) isEqualToString:code]);
+        assert(!Has(WQReportRedact(@"token = @\"abcd1234\""), @"abcd1234"));
+        assert(!Has(WQReportRedact(@"password=[x9!kQ2"), @"x9!kQ2"));
+        assert(Has(WQReportRejected(@"o/r", nil, nil, @"p", @"why", @"password=hunter22"), @"was hidden here"));
+        assert(!Has(WQReportRejected(@"o/r", nil, nil, @"p", @"why", @"int a;"), @"was hidden here"));
+
         NSString *none = WQReportBuild([NSDictionary dictionary]);
         assert(Has(none, @"Commit: (not available)") && Has(none, @"Build errors:\n(not available)"));
         NSString *full = WQReportBuild([NSDictionary dictionaryWithObjectsAndKeys:@"o/r", @"repo", @"abc123", @"commit",

@@ -16,7 +16,7 @@ static inline NSString *WQReportRedact(NSString *text)
         @"\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]+", @"[redacted]",
         @"(?i)(authorization[\"']?\\s*[:=]\\s*)[^\\r\\n]+", @"$1[redacted]",
         @"(?i)\\b(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}", @"$1[redacted]",
-        @"(?i)((password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*[\"']?\\s*[:=]\\s*@?[\"']?)[^\\s\"',;]{4,}", @"$1[redacted]",
+        @"(?i)((password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*[\"']?\\s*[:=]\\s*@?[\"']?)(?!\\[[A-Za-z_]\\w* |[A-Za-z_]\\w*\\(|(?:nil|NULL)\\b)[^\\s\"',;]{4,}", @"$1[redacted]",
         @"(://)[^/\\s:@]+:[^/\\s@]+@", @"$1[redacted]@", nil];
     for (NSUInteger i = 0; i < rules.count; i += 2) {
         NSRegularExpression *rule = [NSRegularExpression regularExpressionWithPattern:[rules objectAtIndex:i] options:0 error:NULL];
@@ -109,9 +109,11 @@ static inline NSString *WQReportContext(NSString *path, NSArray *lines, NSArray 
 static inline NSString *WQReportRejected(NSString *repo, NSString *branch, NSString *commit, NSString *name,
                                          NSString *reason, NSString *context)
 {
-    return WQReportRedact([NSString stringWithFormat:
+    NSString *report = WQReportRedact([NSString stringWithFormat:
         @"A patch was refused. Please make it again against the file as it is now.\n\n"
         @"Repository: %@\nBranch: %@\nCommit: %@\nPatch: %@\n\nReason: %@\n\n%@\n",
         WQReportValue(repo), WQReportValue(branch), WQReportValue(commit), WQReportValue(name), WQReportValue(reason),
         context.length ? WQReportBound(WQReportRedact(context), 12000) : @"File and line context: (not available)"]);
+    if ([report rangeOfString:@"[redacted"].location == NSNotFound) return report;
+    return [report stringByAppendingString:@"\nText marked [redacted] was hidden here and is not what the file holds.\n"];
 }
