@@ -94,6 +94,19 @@ static void WQGHSend(NSString *method, NSString *path, NSDictionary *body, BOOL 
     [task resume];
 }
 
+// Every page of a list, up to 10. path has per_page=100. key names the array
+// when GitHub wraps it in an object; done then gets the same shape back.
+static void WQGHPages(NSString *path, NSString *key, NSUInteger page, NSMutableArray *all, void (^done)(id result, NSString *error))
+{
+    WQGHSend(@"GET", [NSString stringWithFormat:@"%@&page=%lu", path, (unsigned long)page], nil, NO, ^(id json, NSString *error) {
+        id items = key ? ([json isKindOfClass:NSDictionary.class] ? json[key] : nil) : json;
+        if (error || ![items isKindOfClass:NSArray.class]) { done(nil, error ?: @"Unexpected answer."); return; }
+        [all addObjectsFromArray:items];
+        if ([items count] == 100 && page < 10) WQGHPages(path, key, page + 1, all, done);
+        else done(key ? @{key: all} : all, nil);
+    });
+}
+
 // files: path -> tree entry. Returns the entries to change, or nil if refused.
 typedef NSArray *(^WQGHPlan)(NSDictionary<NSString *, NSDictionary *> *files, NSString **problem);
 
@@ -203,6 +216,22 @@ static void WQGHRun(UIViewController *from, NSString *repo, NSString *branch, NS
     self.title = self.path.lastPathComponent;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(leave)];
+    if (self.sha) { [self fetch]; return; }
+    // Text search only knows the default branch: ask for this branch's file.
+    __weak typeof(self) weakSelf = self;
+    NSString *address = [NSString stringWithFormat:@"/repos/%@/contents/%@?ref=%@", self.repo,
+        [self.path stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet],
+        [self.branch stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet]];
+    WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *error) {
+        NSString *found = [json isKindOfClass:NSDictionary.class] ? json[@"sha"] : nil;
+        if (!found) { [weakSelf loaded:nil error:error]; return; }
+        weakSelf.sha = found;
+        [weakSelf fetch];
+    });
+}
+
+- (void)fetch
+{
     __weak typeof(self) weakSelf = self;
     WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/git/blobs/%@", self.repo, self.sha], nil, YES, ^(id data, NSString *error) {
         [weakSelf loaded:data error:error];
@@ -478,7 +507,7 @@ static void WQGHHistory(UIViewController *from, NSString *repo, NSString *branch
 {
     NSString *address = [NSString stringWithFormat:@"/repos/%@/commits?per_page=100&sha=%@&path=%@", repo, WQGHQuery(branch), WQGHQuery(path)];
     WQGHPush(from, @"History", ^(WQGHRows done) {
-        WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *error) {
+        WQGHPages(address, nil, 1, [NSMutableArray array], ^(id json, NSString *error) {
             NSMutableArray *rows = [NSMutableArray array];
             for (NSDictionary *item in json) {
                 NSString *sha = item[@"sha"], *tree = item[@"commit"][@"tree"][@"sha"];
@@ -513,7 +542,7 @@ static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch
 {
     NSString *api = [NSString stringWithFormat:@"/repos/%@/actions", repo];
     WQGHPush(from, @"Actions", ^(WQGHRows done) {
-        WQGHSend(@"GET", [api stringByAppendingString:@"/runs?per_page=30"], nil, NO, ^(id json, NSString *error) {
+        WQGHPages([api stringByAppendingString:@"/runs?per_page=100"], @"workflow_runs", 1, [NSMutableArray array], ^(id json, NSString *error) {
             NSMutableArray *rows = [NSMutableArray array];
             [rows addObject:WQGHRow(@"Start a Workflow…", @"", ^(UIViewController *list) {
                 WQGHPush(list, @"Workflows", ^(WQGHRows loaded) {
@@ -694,7 +723,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
                     editor.repo = repo;
                     editor.branch = branch;
                     editor.path = path;
-                    editor.sha = sha;
+                    editor.sha = inside ? nil : sha;
                     [list.navigationController pushViewController:editor animated:YES];
                 })];
             }
@@ -866,13 +895,15 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
     if (!WQGHToken()) { [self show:@[] status:@"Tap Token to sign in."]; return; }
     [self show:@[] status:@"Loading…"];
     __weak typeof(self) weakSelf = self;
-    WQGHSend(@"GET", [self apiPath], nil, NO, ^(id json, NSString *error) {
+    void (^got)(id, NSString *) = ^(id json, NSString *error) {
         if (![json isKindOfClass:NSArray.class]) { [weakSelf show:@[] status:error ?: @"Unexpected answer."]; return; }
         NSSortDescriptor *kind = [NSSortDescriptor sortDescriptorWithKey:@"type" ascending:YES];
         NSSortDescriptor *name = [NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedStandardCompare:)];
         NSArray *items = weakSelf.repo ? [json sortedArrayUsingDescriptors:@[kind, name]] : json;
         [weakSelf show:items status:[items count] ? nil : @"Nothing here."];
-    });
+    };
+    if (self.repo) WQGHSend(@"GET", [self apiPath], nil, NO, got);
+    else WQGHPages([self apiPath], nil, 1, [NSMutableArray array], got);
 }
 
 - (void)askToken
@@ -1126,7 +1157,7 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
     NSString *repo = self.repo, *current = self.branch;
     NSString *api = [@"/repos/" stringByAppendingString:repo];
     WQGHPush(self, @"Branches", ^(WQGHRows done) {
-        WQGHSend(@"GET", [api stringByAppendingString:@"/branches?per_page=100"], nil, NO, ^(id json, NSString *error) {
+        WQGHPages([api stringByAppendingString:@"/branches?per_page=100"], nil, 1, [NSMutableArray array], ^(id json, NSString *error) {
             NSMutableArray *rows = [NSMutableArray array];
             [rows addObject:WQGHRow([@"New Branch from " stringByAppendingString:current], @"", ^(UIViewController *list) {
                 [self ask:@"Branch name" text:@"" done:^(NSString *name) {
@@ -1239,7 +1270,15 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
     if (index == urls.count) {
         self.view.userInteractionEnabled = YES;
         [self commit:[NSString stringWithFormat:@"Upload %lu file(s)", (unsigned long)entries.count]
-                plan:^NSArray *(NSDictionary *__unused files, NSString **__unused problem) { return entries; }];
+                plan:^NSArray *(NSDictionary *files, NSString **__unused problem) {
+            NSMutableArray *changes = [NSMutableArray array];
+            for (NSDictionary *entry in entries) {
+                NSMutableDictionary *change = [entry mutableCopy];
+                if ([files[entry[@"path"]][@"mode"] isEqual:@"100755"]) change[@"mode"] = @"100755";
+                [changes addObject:change];
+            }
+            return changes;
+        }];
         return;
     }
     NSURL *url = urls[index];
@@ -1771,7 +1810,7 @@ static void WQApplyPickRepo(UIViewController *from, NSString *title, void (^next
     repos.title = title;
     repos.loader = ^(WQGHRows done) {
         if (!WQGHToken()) { done(@[], @"Sign in first: My Repos, then Token."); return; }
-        WQGHSend(@"GET", @"/user/repos?per_page=100&sort=pushed", nil, NO, ^(id json, NSString *error) {
+        WQGHPages(@"/user/repos?per_page=100&sort=pushed", nil, 1, [NSMutableArray array], ^(id json, NSString *error) {
             NSMutableArray *rows = [NSMutableArray array];
             for (NSDictionary *repo in [json isKindOfClass:NSArray.class] ? json : @[]) {
                 NSString *full = repo[@"full_name"], *usual = repo[@"default_branch"];
