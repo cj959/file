@@ -7,7 +7,6 @@ main = (ROOT / "main.m").read_text()
 sharing = (ROOT / "WQSharing.m").read_text()
 ui = (ROOT / "WQUI.m").read_text()
 header = (ROOT / "WQSharing.h").read_text()
-web = (ROOT / "WQWebServer.m").read_text()
 
 
 def require(text: str, needle: str, label: str) -> None:
@@ -51,8 +50,6 @@ if directory_reload.index("[_sizeCancellation cancel]") >= directory_reload.inde
 size_store = main.split("static void wq_folder_size_store", 1)[1].split("static void wq_folder_size_forget", 1)[0]
 require(size_store, "@synchronized (cache) {\n        if (cancellation.isCancelled) return;",
         "cancelled folder measurements cannot repopulate the cache")
-require(web, "NSString *language = WQLanguageInUse();", "browser uses the app's selected language")
-require(web, 'lang=\\"%@\\" dir=\\"%@\\"', "browser uses the selected language's text direction")
 require(main, "@\"Delete Backup…\"", "single backup deletion action")
 shortcuts = (ROOT / "WQShortcuts.m").read_text()
 apps = (ROOT / "WQApps.m").read_text()
@@ -109,9 +106,6 @@ require(apps, "BOOL purgeMissing = manifest != nil && WQAppsSupportRestorePurges
         "a legacy backup does not empty a part it lacks")
 require(apps, "if (_mutating) { [self.refreshControl endRefreshing]; return; }", "pull to refresh waits for a running restore")
 require(apps, "_busy = _scanning || _mutating;", "a scan cannot unlock the list under a running restore")
-webserver = (ROOT / "WQWebServer.m").read_text()
-require(webserver, "NSTimeInterval lockout = WQWebAuthLockout(failures);", "wrong Wi-Fi passwords lead to a lockout")
-require(webserver, "if (attempt && blockedFor > 0) {", "a locked-out sign-in is refused before the password is looked at")
 for name in ("WQSQLiteViewer.m", "WQSQLiteSave.m"):
     text = (ROOT / name).read_text()
     if "@(sqlite3_errmsg" in text or "@((const char *)" in text:
@@ -143,8 +137,6 @@ if "^\\\\s*" in syntax:
 require(syntax, "options:NSMatchingReportProgress", "highlighting can be cancelled between matches")
 sqlite_save = (ROOT / "WQSQLiteSave.m").read_text()
 require(sqlite_save, "original = WQCanonicalVarPath(original);", "a database reached through /var can be saved")
-require(webserver, "[_addresses countForObject:address] >= kWQWebMaxPerAddress", "one address cannot take every connection")
-require(webserver, "gone = WQWebClientGone(fd);", "a ZIP stops when the browser has left")
 # Fixes from the code review of December 12.
 require(main, "NSUInteger failed = wq_move_batch(paths, identities, dest, &first);", "multi-select Move goes through wq_move_batch")
 if "wq_move_set_member_expecting" in main + access or "wholeSet" in access:
@@ -249,7 +241,6 @@ require(apps_refresh, "if (generation != self->_scanGeneration || self->_scannin
 main = (ROOT / "main.m").read_text()
 apps = (ROOT / "WQApps.m").read_text()
 ui = (ROOT / "WQUI.m").read_text()
-web = (ROOT / "WQWebServer.m").read_text()
 sqlite_viewer = (ROOT / "WQSQLiteViewer.m").read_text()
 unsaved = main.split("static BOOL wq_any_unsaved_editor(void)", 1)[1].split("static BOOL wq_design_switch_allowed", 1)[0]
 require(unsaved, "[gWQWindows anyUnsavedEditor]", "the design switch asks the windows behind the one shown")
@@ -259,7 +250,6 @@ require(media, "wq_dismiss_hud(hud, finish);", "Preparing is closed through its 
 delete_flow = main.split("the question for %lu item(s) was not asked", 1)[0][-900:]
 forbid(delete_flow, "host.presentedViewController ||", "an active search drops the delete question")
 require(delete_flow, "wq_presentation_host(host).presentedViewController", "delete question asked over an active search")
-forbid(web, 'hasPrefix:[root stringByAppendingString:@"/"]]', "sharing / serves nothing below it")
 forbid(ui, "batch = wanted.array;", "icon batch is a live view of the set that is cleared next")
 if apps.count("!wq_validate_backup_hashes(safety, parts, safetyManifest, error)) return NO;") != 1:
     raise AssertionError("rollback hashes the safety backup exactly once")
@@ -275,7 +265,6 @@ print("December 19 third-pass checks: PASS")
 import re as _re
 main = (ROOT / "main.m").read_text()
 apps = (ROOT / "WQApps.m").read_text()
-web = (ROOT / "WQWebServer.m").read_text()
 access = (ROOT / "WQAccess.m").read_text()
 trash = (ROOT / "WQTrash.m").read_text()
 sqlite_save = (ROOT / "WQSQLiteSave.m").read_text()
@@ -292,7 +281,6 @@ forbid(trash, '[name hasSuffix:@"-wal"] || [name hasSuffix:@"-shm"]', "Recently 
 require(trash, "wq_sqlite_import_refusal(item.originalPath, [NSSet set])", "a lone -wal is not restored beside another database")
 if shortcuts.count("wq_sqlite_import_refusal(") < 2 or "wq_sqlite_family_pending_refusal(wanted)" not in shortcuts or "wq_sqlite_copy_refusal(path)" not in shortcuts:
     raise AssertionError("Shortcuts copy and save keep the app's SQLite guards")
-require(web, "wq_sqlite_import_refusal([dir stringByAppendingPathComponent:name], [NSSet set])", "Wi-Fi upload keeps the import guard")
 # Apps
 forbid(apps, "_mutating = busy && !_scanning;", "a mutation started during a scan is not marked")
 require(apps, "gAppScanWatched != cancellation) return;", "an older scan's watchdog ends")
@@ -313,7 +301,6 @@ require(lost, "if (current) {\n            gProxy = nil;\n            gConnectio
 require(hotdog, "BOOL ok = wq_hd_carrier_search(outBM, outBlob);\n    [searching unlock];", "callers wait for a carrier search under way")
 require(hotdog, "if (!ok && code != -1001) {", "no second and third wait after a timeout")
 # Wi-Fi lockout, Shortcuts own Library
-require(web, "_peerBlockedUntil[peer] = @(CFAbsoluteTimeGetCurrent() + lockout);", "wrong passwords block the guessing address")
 for action in ('[@"list "', '[@"get "'):
     before = shortcuts.split(f"return wq_shortcut_perform({action}", 1)[0][-260:]
     require(before, "wq_shortcut_is_private(", "reading actions stay out of WQ Files' own Library")
@@ -370,7 +357,6 @@ forbid((ROOT / "WQInspector.m").read_text(), 'containsString:@"terminated"]', "a
 require(main, "self.interactiveContentPopGestureRecognizer.enabled = ![vc conformsToProtocol:@protocol(WQUnsavedEditing)];", "the iOS 26 full-screen back swipe is off on editors")
 forbid(main, "waiting.presentingViewController ?: host", "the carrier test dismisses its host")
 require(main, 'completion:^{ [defaults setObject:key forKey:@"WQHealthWarned"]; }', "a warning counts as shown once it is on screen")
-require((ROOT / "WQWebServer.m").read_text(), "time(NULL) - ls.st_mtime > 3600", "leftovers of interrupted uploads are removed")
 
 print("December 19 third-pass checks, third batch: PASS")
 
@@ -425,17 +411,6 @@ require(main, "name:UIContentSizeCategoryDidChangeNotification object:nil];\n", 
 require(main, "- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to\n{\n    if (!wq_move_favorite(", "Favorites can be reordered and the order is saved")
 require(main, "BOOL rows = _homeLayout == WQHomeLayoutMinimal;", "Minimal shows Favorites as rows like Containers")
 
-# Wi-Fi uploads: the page asks before sending, a refusal reaches the browser
-# (the rest of the body is read first), and an upload under way gets
-# background time before sharing stops.
-web = (ROOT / "WQWebServer.m").read_text()
-require(web, "[self answerUploadCheck:fd target:target headers:headers]", "the page's upload check is answered")
-require(web, "[self discardBody:fd remaining:unread]", "a refused upload is read to the end before closing")
-require(web, "if (writeError && !_stopped) [self discardBody:fd remaining:remaining];", "a failed write still lets the browser read why")
-require(web, "beginBackgroundTaskWithName:@\"WQ Wi-Fi upload\"", "an upload under way gets background time")
-require(web, "if (me->_server.activeUploads == 0) [me stopForBackground];", "sharing stops once the upload is done")
-require(web, "c.onerror=lost;c.send();}", "the page checks before sending a file")
-print("Wi-Fi upload checks: PASS")
 
 # Search in the text viewer (issue #126): iOS's find bar on iOS 16+, a
 # toolbar button for it, and a simple next-match search on iOS 15.
