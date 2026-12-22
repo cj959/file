@@ -704,6 +704,8 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 }
 
 // repo == nil lists repositories; otherwise the folder `path` of repo.
+static void WQApplyOpenPatch(UIViewController *from, NSURL *url);
+
 @interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate, UISearchResultsUpdating>
 @property (nonatomic, copy) NSString *repo, *path, *branch;
 @end
@@ -729,6 +731,13 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
             return [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *__unused a) { run(); }];
         };
         NSArray *add = @[
+            item(@"Paste a Patch", ^{
+                NSString *patch = UIPasteboard.generalPasteboard.string;
+                NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"pasted.patch"]];
+                if (patch.length && [patch writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:NULL])
+                    WQApplyOpenPatch(weakSelf, file);
+                else WQGHTell(weakSelf, @"There is no text on the clipboard.");
+            }),
             item(@"New Private Repo", ^{ [weakSelf wqNewRepo:YES]; }),
             item(@"New Public Repo", ^{ [weakSelf wqNewRepo:NO]; }),
             item(@"Fork a Repo", ^{
@@ -1480,6 +1489,10 @@ static WQApplyMake WQApplyFiles(NSDictionary<NSString *, NSData *> *files)
         NSMutableArray *changes = [NSMutableArray array];
         for (NSString *path in [files.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
             NSDictionary *old = existing[path];
+            if (files[path].length > WQApplyMaxFileBytes) {
+                done(nil, [path stringByAppendingString:@" is over 100 MB, which GitHub does not accept."]);
+                return;
+            }
             if (old && !([old[@"mode"] isEqual:@"100644"] || [old[@"mode"] isEqual:@"100755"])) {
                 done(nil, [path stringByAppendingString:@" is a link or submodule."]);
                 return;
@@ -1498,23 +1511,33 @@ static WQApplyMake WQApplyFiles(NSDictionary<NSString *, NSData *> *files)
 
 static void WQApplyUpload(NSString *git, NSArray *changes, NSMutableArray *entries, void (^done)(NSString *problem))
 {
-    if (entries.count == changes.count) { done(nil); return; }
-    NSDictionary *change = changes[entries.count];
-    NSData *data = change[@"data"];
-    if (!data) {
-        [entries addObject:change];
-        WQApplyUpload(git, changes, entries, done);
+    // Small text files ride along in the one tree request (up to 10 MB in all),
+    // because GitHub limits how many uploads it takes per minute.
+    NSUInteger inlined = 0;
+    for (NSDictionary *entry in entries) inlined += [entry[@"content"] length];
+    // A loop, not recursion: thousands of files would overflow the stack.
+    while (entries.count < changes.count) {
+        NSDictionary *change = changes[entries.count];
+        NSData *data = change[@"data"];
+        if (!data) { [entries addObject:change]; continue; }
+        NSString *text = data.length <= 1024 * 1024 && inlined + data.length <= 10 * 1024 * 1024
+            ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        // Only if the text turns back into exactly the same bytes.
+        if (text && [[text dataUsingEncoding:NSUTF8StringEncoding] isEqualToData:data]) {
+            inlined += text.length;
+            [entries addObject:@{@"path": change[@"path"], @"type": @"blob", @"mode": change[@"mode"], @"content": text}];
+            continue;
+        }
+        WQGHSend(@"POST", [git stringByAppendingString:@"/blobs"],
+            @{@"content": [data base64EncodedStringWithOptions:0], @"encoding": @"base64"}, NO, ^(id blob, NSString *error) {
+            if (error) { done(error); return; }
+            [entries addObject:@{@"path": change[@"path"], @"type": @"blob", @"mode": change[@"mode"], @"sha": blob[@"sha"]}];
+            WQApplyUpload(git, changes, entries, done);
+        });
         return;
     }
-    WQGHSend(@"POST", [git stringByAppendingString:@"/blobs"],
-        @{@"content": [data base64EncodedStringWithOptions:0], @"encoding": @"base64"}, NO, ^(id blob, NSString *error) {
-        if (error) { done(error); return; }
-        [entries addObject:@{@"path": change[@"path"], @"type": @"blob", @"mode": change[@"mode"], @"sha": blob[@"sha"]}];
-        WQApplyUpload(git, changes, entries, done);
-    });
+    done(nil);
 }
-
-// Never forced. With fresh set, the commit goes on a new branch of that name.
 static void WQApplyCommit(NSDictionary *ready, NSString *message, NSString *fresh, void (^done)(NSString *sha, NSString *problem))
 {
     NSString *git = ready[@"git"];
@@ -1764,27 +1787,31 @@ static void WQApplyPickRepo(UIViewController *from, NSString *title, void (^next
     [from presentViewController:window animated:YES completion:nil];
 }
 
-static const NSUInteger WQApplyMaxBytes = 20 * 1024 * 1024;
-static const NSUInteger WQApplyMaxFiles = 200;
+// GitHub takes at most 100 MB per file. The rest is what a phone can hold and
+// what GitHub lets one token send in an hour.
+static const NSUInteger WQApplyMaxFileBytes = 100 * 1024 * 1024;
+static const NSUInteger WQApplyMaxBytes = 1024 * 1024 * 1024;
+static const NSUInteger WQApplyMaxPatchBytes = 100 * 1024 * 1024;
+static const NSUInteger WQApplyMaxPatchFiles = 1000;
+static const NSUInteger WQApplyMaxFiles = 5000;
 
 // The shared file's bytes, read while access to it lasts.
 static NSData *WQApplyRead(NSURL *url, NSUInteger limit)
 {
     BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:url error:NULL];
-    NSData *data = [handle readDataOfLength:limit + 1];
-    [handle closeFile];
+    // Mapped, so a big file is not all held in memory at once.
+    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:NULL];
     if (scoped) [url stopAccessingSecurityScopedResource];
     return data.length <= limit ? data : nil;
 }
 
 static void WQApplyOpenPatch(UIViewController *from, NSURL *url)
 {
-    NSData *data = WQApplyRead(url, 2 * 1024 * 1024);
+    NSData *data = WQApplyRead(url, WQApplyMaxPatchBytes);
     NSString *patch = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-    NSString *problem = @"The patch could not be read, is over 2 MB or is not text.";
+    NSString *problem = @"The patch could not be read, is over 100 MB or is not text.";
     NSArray *files = patch ? WQPatchParse(patch, &problem) : nil;
-    if (files.count > WQApplyMaxFiles) { files = nil; problem = @"The patch changes more than 200 files."; }
+    if (files.count > WQApplyMaxPatchFiles) { files = nil; problem = @"The patch changes more than 1000 files."; }
     if (!files) { WQGHTell(from, problem); return; }
     NSString *name = url.lastPathComponent;
     WQApplyPickRepo(from, @"Apply Patch To", ^(UIViewController *list, NSString *repo, NSString *branch) {
@@ -1811,11 +1838,12 @@ static NSDictionary<NSString *, NSData *> *WQApplyUnzip(NSData *zip, NSString **
         }
         NSDictionary *paths = WQImportPaths(names);
         for (NSString *path in paths) {
-            NSData *data = [NSData dataWithContentsOfFile:[out stringByAppendingPathComponent:paths[path]]];
+            NSData *data = [NSData dataWithContentsOfFile:[out stringByAppendingPathComponent:paths[path]]
+                options:NSDataReadingMappedIfSafe error:NULL];
             if (!data) { *problem = @"A file in the ZIP could not be read."; files = nil; break; }
             files[path] = data;
         }
-        if (files.count > WQApplyMaxFiles) { files = nil; *problem = @"The ZIP has more than 200 files."; }
+        if (files.count > WQApplyMaxFiles) { files = nil; *problem = @"The ZIP has more than 5000 files."; }
         else if (files && !files.count) { files = nil; *problem = @"The ZIP has no files to add."; }
     }
     [fm removeItemAtPath:work error:NULL];
@@ -1865,7 +1893,7 @@ void wq_github_open_shared(UIViewController *from, NSURL *url, void (^inspector)
     BOOL zip = [kind isEqualToString:@"zip"];
     NSData *data = WQApplyRead(url, WQApplyMaxBytes);
     void (^repository)(void) = ^{
-        if (!data) WQGHTell(from, @"The file could not be read or is over 20 MB.");
+        if (!data) WQGHTell(from, @"The file could not be read or is over 1 GB.");
         else if (zip) WQApplyOpenZip(from, name, data);
         else WQApplyOpenOne(from, name, data);
     };
