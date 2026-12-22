@@ -36,7 +36,6 @@
 #import "WQSQLiteSave.h"
 #import "WQTrash.h"
 #import "WQArchive.h"
-#import "WQWebServer.h"
 #import "WQTheme.h"
 #import "WQGitHub.h"
 #import "WQSyntax.h"
@@ -3512,7 +3511,7 @@ static NSString *wq_inspectors_summary(void)
 
 // A .zip opened with WQ Files (share sheet, Files app): installed as an
 // inspector when it holds one, otherwise explained.
-static void wq_install_inspector_url(UIViewController *host, NSURL *url)
+static void wq_install_inspector_confirmed(UIViewController *host, NSURL *url)
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".zip"]];
@@ -3534,6 +3533,19 @@ static void wq_install_inspector_url(UIViewController *host, NSURL *url)
                 wq_alert(host, @"Not an Inspector", WQVerbatim(error ?: @"?"));
         });
     });
+}
+
+// Nothing is installed or replaced without a tap on OK.
+static void wq_install_inspector_url(UIViewController *host, NSURL *url)
+{
+    if (!host) return;
+    UIAlertController *alert = wq_alert_controller(@"Inspectors", WQVerbatim(url.lastPathComponent), UIAlertControllerStyleAlert);
+    __weak UIViewController *weakHost = host;
+    [alert addAction:wq_alert_action(@"OK", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
+        wq_install_inspector_confirmed(weakHost, url);
+    })];
+    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
+    [host presentViewController:alert animated:YES completion:nil];
 }
 
 // Open As → Custom Inspector…: the installed inspectors for this file; one
@@ -3908,8 +3920,6 @@ static NSString *wq_builtin_title_key(NSString *path, NSString *title);
     }
     [menuItems addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Copy Path") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil
                           handler:^(UIAction *__unused a) { UIPasteboard.generalPasteboard.string = path; }]];
-    [menuItems addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Share on Wi-Fi…") image:[UIImage systemImageNamed:@"wifi"] identifier:nil
-                          handler:^(UIAction *__unused a) { [weakSelf shareOnWiFi]; }]];
     [menuItems addObject:[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
         WQDirViewController *folder = weakSelf;
         if (!folder) { completion(@[]); return; }
@@ -4058,26 +4068,6 @@ static NSString *wq_builtin_title_key(NSString *path, NSString *title);
     // Folder sizes share one queue: the folder in front measures, not this
     // one. Measured sizes are kept; the rest resume when it's back.
     [_sizeCancellation cancel];
-}
-
-// Wi-Fi sharing of this folder. Container roots (App Data and so on) can't be
-// listed directly; the server gets the containers this screen found instead.
-- (void)shareOnWiFi
-{
-    // Never list here: on a container root that goes through the sandbox
-    // access path and can take long enough to freeze the screen.
-    NSArray<WQWebEntry *> *entries = nil;
-    if (_allEnumerated) {
-        NSMutableArray<WQWebEntry *> *list = [NSMutableArray new];
-        for (WQItem *item in _all) {
-            WQWebEntry *entry = [WQWebEntry new];
-            entry.path = item.path;
-            entry.label = item.label;
-            [list addObject:entry];
-        }
-        entries = list;
-    }
-    wq_present_wifi_sharing(self, _path, _baseTitle ?: _path.lastPathComponent, entries, !self.readOnly && !_backupStorage);
 }
 
 // Device strip, then the full path in normal-size text that wraps at the
@@ -7309,7 +7299,7 @@ static void wq_open_release_notes(UINavigationController *nav)
         [nav pushViewController:[WQReleaseNotesViewController new] animated:YES];
         return;
     }
-    [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/kolbicz/WQFiles/releases"] options:@{} completionHandler:nil];
+    [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/cj959/file/releases"] options:@{} completionHandler:nil];
 }
 
 #pragma mark - Recent
@@ -8248,7 +8238,7 @@ static void wq_check_for_update(void (^show)(NSString *version))
     NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     config.timeoutIntervalForRequest = 15;
     config.HTTPCookieStorage = nil;
-    NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/kolbicz/WQFiles/main/source.json"];
+    NSURL *url = [NSURL URLWithString:@"https://raw.githubusercontent.com/cj959/file/main/source.json"];
     config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;   // never an answer kept from before
     config.URLCache = nil;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
@@ -8271,77 +8261,13 @@ static void wq_check_for_update(void (^show)(NSString *version))
     [session finishTasksAndInvalidate];   // or the session lives until the app quits
 }
 
-// The update banner's tap. WQFiles-trollstore.tipa is the only build signed
-// as WQFILES000.cz.kolbi.wqfiles (entitlements-trollstore.plist), so that
-// identity says this install came from the .tipa; TrollStore's own marker
-// next to the app can't be checked, because iOS keeps the folder around the
-// app's bundle closed. With full TrollStore on the device the release's
-// .tipa goes straight to its apple-magnifier://install link (TrollStore
-// 1.3+ took over that system scheme so apps can't detect it by its own); with TrollStore Lite, or
-// neither known, it is downloaded to open in the installer. Every other
-// install goes to the release page: SideStore and AltStore users who added
-// the source see the update there.
-typedef struct __SecTask *WQUpdateTaskRef;
-extern WQUpdateTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
-extern CFTypeRef SecTaskCopyValueForEntitlement(WQUpdateTaskRef task, CFStringRef entitlement, CFErrorRef *error);
-
-static NSString *wq_own_application_identifier(void)
-{
-    WQUpdateTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
-    if (!task) return nil;
-    CFTypeRef value = SecTaskCopyValueForEntitlement(task, CFSTR("application-identifier"), NULL);
-    CFRelease(task);
-    if (!value) return nil;
-    NSString *appID = CFGetTypeID(value) == CFStringGetTypeID() ? [(__bridge NSString *)value copy] : nil;
-    CFRelease(value);
-    return appID;
-}
-
+// The update banner's tap: the release page of this repository. Nothing is
+// downloaded or installed by the app itself.
 static void wq_open_update(UIViewController *host, UIView *source, NSString *version)
 {
-    NSURL *page = [NSURL URLWithString:@"https://github.com/kolbicz/WQFiles/releases/latest"];
-    NSString *appID = wq_own_application_identifier();
-    BOOL tipa = [appID hasPrefix:@"WQFILES000."];
-    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"0123456789."];
-    BOOL plainVersion = version.length && [version stringByTrimmingCharactersInSet:allowed].length == 0;
-    if (!tipa || !plainVersion) {
-        wq_log(@"update: opening the release page (%@)", tipa ? @"unexpected version" : [NSString stringWithFormat:@"signed as %@", appID ?: @"(no application-identifier)"]);
-        [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
-        return;
-    }
-    NSURL *tipaURL = [NSURL URLWithString:[NSString stringWithFormat:
-        @"https://github.com/kolbicz/WQFiles/releases/download/v%@/WQFiles-trollstore.tipa", version]];
-    BOOL trollStore = wq_bundle_path_for_id(@"com.opa334.TrollStore") != nil;
-    BOOL lite = wq_bundle_path_for_id(@"com.opa334.TrollStoreLite") != nil;
-    if (!trollStore || lite) {
-        wq_log(@"update: .tipa install, %@; downloading %@", lite ? @"TrollStore Lite installed" : @"TrollStore not found", tipaURL.lastPathComponent);
-        [UIApplication.sharedApplication openURL:tipaURL options:@{} completionHandler:nil];
-        return;
-    }
-    // The link only reaches TrollStore while its URL Scheme setting is on;
-    // off, iOS opens Magnifier and reports success, and a sandboxed app
-    // can't read which app holds the scheme. So the user picks.
-    NSURLComponents *install = [NSURLComponents componentsWithString:@"apple-magnifier://install"];
-    install.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:tipaURL.absoluteString]];
-    UIAlertController *sheet = wq_alert_controller(WQVerbatim(WQLocalizedFormat(@"Update to WQ Files %@", version)),
-        @"Install with TrollStore needs URL Scheme turned on in TrollStore's settings; otherwise iOS opens the Magnifier app. Download in Browser saves the .tipa to open in TrollStore.",
-        UIAlertControllerStyleActionSheet);
-    [sheet addAction:wq_alert_action(@"Install with TrollStore", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        wq_log(@"update: .tipa install with TrollStore; asking it to install %@ %@", version, tipaURL.lastPathComponent);
-        [UIApplication.sharedApplication openURL:install.URL options:@{} completionHandler:^(BOOL success) {
-            if (success) return;
-            wq_log(@"update: TrollStore didn't take the install link; downloading %@", tipaURL.lastPathComponent);
-            [UIApplication.sharedApplication openURL:tipaURL options:@{} completionHandler:nil];
-        }];
-    })];
-    [sheet addAction:wq_alert_action(@"Download in Browser", UIAlertActionStyleDefault, ^(UIAlertAction *__unused a) {
-        wq_log(@"update: .tipa install with TrollStore; downloading %@ in the browser", tipaURL.lastPathComponent);
-        [UIApplication.sharedApplication openURL:tipaURL options:@{} completionHandler:nil];
-    })];
-    [sheet addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, nil)];
-    sheet.popoverPresentationController.sourceView = source ?: host.view;
-    sheet.popoverPresentationController.sourceRect = (source ?: host.view).bounds;
-    [host presentViewController:sheet animated:YES completion:nil];
+    (void)host; (void)source;
+    wq_log(@"update: opening the release page for %@", version);
+    [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://github.com/cj959/file/releases/latest"] options:@{} completionHandler:nil];
 }
 
 // Shared by both start screens (new design in a tab bar, classic without).
@@ -10493,7 +10419,6 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 @implementation WQPrismSettingsViewController {
     // Read off the main thread when the screen appears (keychain, a scan of
     // the inspectors folder), not while a cell is configured.
-    NSString *_passwordSummary, *_inspectorsSummary;
 }
 
 - (instancetype)init
@@ -10523,18 +10448,16 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
     [self refreshSummaries];
 }
 
-// The Sharing Password and Inspectors rows show a state that is read off the
-// main thread: at every appearance, and after the password was edited.
+// The Inspectors row shows a state that is read off the main thread at every
+// appearance.
 - (void)refreshSummaries
 {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *password = WQLocalized(wq_sharing_password() ? @"Fixed" : @"Random each time");
         NSString *inspectors = wq_inspectors_summary();
         dispatch_async(dispatch_get_main_queue(), ^{
             typeof(self) me = weakSelf;
             if (!me) return;
-            me->_passwordSummary = password;
             me->_inspectorsSummary = inspectors;
             [me.tableView reloadData];
         });
@@ -10548,7 +10471,7 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
     // section 2: Access Route, hotd0g Local Setup, Reset Access Cache (last, and
     // only where worse_query can run: it repairs worse_query's App Group cache)
     // section 0, row 11: Restore Windows
-    return section == 0 ? 11 : section == 1 ? 7 : (wq_worse_query_supported_os() ? 3 : 2);
+    return section == 0 ? 11 : section == 1 ? 6 : (wq_worse_query_supported_os() ? 3 : 2);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
@@ -10559,7 +10482,6 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
     if (section == 2) return wq_troubleshooting_footer();
-    if (section == 1) return WQLocalized(@"Sharing Password: a fixed password for Wi-Fi Sharing instead of a new random one each time. It is kept in the keychain.");
     if (section != 0) return nil;
     return [NSString stringWithFormat:@"%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@\n\n%@",
             WQLocalized(@"Allow Deleting: when off, nothing can be deleted: no Delete or swipe to delete in folders and backups, no Clear Data in Apps and no cleaning in the Cache Cleaner. Saving, moving and restoring still work.\n\nShow Item Counts: shows how many items each folder holds. Every subfolder has to be listed for this, which slows down folders with many subfolders, especially in other apps' data."),
@@ -10581,6 +10503,8 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     // Row 7 was Theme: later rows keep their old numbers below.
     if (indexPath.section == 0 && indexPath.row >= 7) indexPath = [NSIndexPath indexPathForRow:indexPath.row + 1 inSection:0];
+    // Section 1, row 1 was Sharing Password: same again.
+    if (indexPath.section == 1 && indexPath.row >= 1) indexPath = [NSIndexPath indexPathForRow:indexPath.row + 1 inSection:1];
     if (indexPath.section == 0 && (indexPath.row == 9 || indexPath.row == 10)) {
         wq_configure_shortcuts_row(cell, c, indexPath.row == 9);
         return cell;
@@ -10663,12 +10587,11 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
-    NSArray<NSString *> *titles = @[@"Language", @"Sharing Password", @"Inspectors", @"Excluded Apps", @"Log", @"Release Notes", @"About"];
+    NSArray<NSString *> *titles = @[@"Language", @"", @"Inspectors", @"Excluded Apps", @"Log", @"Release Notes", @"About"];
     NSArray<NSString *> *symbols = @[@"globe", @"key", @"curlybraces", @"eye.slash", @"doc.plaintext", @"list.bullet.rectangle", @"info.circle"];
     c.text = WQLocalizedNullable(titles[(NSUInteger)indexPath.row]);
     c.image = [UIImage systemImageNamed:symbols[(NSUInteger)indexPath.row]];
     if (indexPath.row == 0) c.secondaryText = wq_language_name(wq_chosen_language());
-    if (indexPath.row == 1) c.secondaryText = _passwordSummary;
     if (indexPath.row == 2) c.secondaryText = _inspectorsSummary;
     if (indexPath.row == 3) {
         NSUInteger excluded = wq_excluded_apps().count;
@@ -10698,18 +10621,16 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
         }
         return;
     }
-    if (indexPath.row == 0) {
+    NSInteger row = indexPath.row >= 1 ? indexPath.row + 1 : indexPath.row;
+    if (row == 0) {
         [self.navigationController pushViewController:[WQLanguageViewController new] animated:YES];
-    } else if (indexPath.row == 1) {
-        __weak typeof(self) weakSelf = self;
-        wq_edit_sharing_password(self, ^{ [weakSelf refreshSummaries]; });
-    } else if (indexPath.row == 2) {
+    } else if (row == 2) {
         wq_open_inspectors_folder(self.navigationController);
-    } else if (indexPath.row == 3) {
+    } else if (row == 3) {
         [self.navigationController pushViewController:wq_excluded_apps_controller() animated:YES];
-    } else if (indexPath.row == 4) {
+    } else if (row == 4) {
         [self.navigationController pushViewController:[WQLogViewController new] animated:YES];
-    } else if (indexPath.row == 5) {
+    } else if (row == 5) {
         wq_open_release_notes(self.navigationController);
     } else {
         NSString *version = [NSString stringWithFormat:@"%@\n\n%@", wq_app_version_line(), wq_credit_line()];
@@ -12100,7 +12021,7 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
 {
     // System Groups is the extra last row, on iOS 27 only.
     if (section == 3) return wq_worse_query_supported_os() ? 3 : 2;   // Access Route, hotd0g Local Setup, Reset Access Cache (worse_query only)
-    if (section == 2) return 12;   // row 7: Sharing Password, row 8: Show Folder Sizes, row 9: App Store Icons, rows 10 and 11: Shortcuts read and change
+    if (section == 2) return 11;   // row 7 was Sharing Password (skipped), row 8: Show Folder Sizes, row 9: App Store Icons, rows 10 and 11: Shortcuts read and change
     return section == 0 ? (NSInteger)_locations.count + (wq_system_areas_offered() ? 1 : 0) : 11;   // row 10: Release Notes
 }
 
@@ -12119,8 +12040,7 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
         return [NSString stringWithFormat:@"%@\n\n%@",
                 WQLocalized(@"Allow Deleting: when off, nothing can be deleted: no Delete or swipe to delete in folders and backups, no Clear Data in Apps and no cleaning in the Cache Cleaner. Saving, moving and restoring still work.\n\nShow Item Counts: shows how many items each folder holds. Every subfolder has to be listed for this, which slows down folders with many subfolders, especially in other apps' data."),
                 [NSString stringWithFormat:@"%@\n\n%@", WQLocalized(@"Keep Data Before Restore: restoring an app or file backup first backs up what's there now, so a failed restore can be undone. When off, that backup is deleted once the restore succeeded."),
-                 [NSString stringWithFormat:@"%@\n\n%@\n\n%@", WQLocalized(@"Reopen Last Folder: WQ Files starts in the folder you were in. Check for Updates: twice a day WQ Files reads the public release list on GitHub and shows a note when a new version is out; nothing about your device is sent."),
-                  WQLocalized(@"Sharing Password: a fixed password for Wi-Fi Sharing instead of a new random one each time. It is kept in the keychain."),
+                 [NSString stringWithFormat:@"%@\n\n%@", WQLocalized(@"Reopen Last Folder: WQ Files starts in the folder you were in. Check for Updates: twice a day WQ Files reads the public release list on GitHub and shows a note when a new version is out; nothing about your device is sent."),
                   [NSString stringWithFormat:@"%@\n\n%@\n\n%@", WQLocalized(kWQFolderSizesFooter), WQLocalized(kWQStoreIconsFooter), WQLocalized(kWQShortcutsFooter)]]]];
     return section == 1
         ? WQLocalized(@"Overwritten and deleted files are copied to Backups first (also visible in the Files app). Long-press a backup to restore it.")
@@ -12134,6 +12054,7 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
     UIListContentConfiguration *c = cell.defaultContentConfiguration;
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.section == 2 && indexPath.row >= 7) indexPath = [NSIndexPath indexPathForRow:indexPath.row + 1 inSection:2];
     if (indexPath.section == 3 && indexPath.row == 0) {
         wq_configure_access_route_row(cell);
         return cell;
@@ -12147,15 +12068,6 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
         c.image = [UIImage systemImageNamed:@"arrow.counterclockwise.circle"];
         cell.contentConfiguration = c;
         cell.accessoryType = UITableViewCellAccessoryNone;
-        return cell;
-    }
-    if (indexPath.section == 2 && indexPath.row == 7) {
-        UIListContentConfiguration *v = [UIListContentConfiguration valueCellConfiguration];
-        v.text = WQLocalized(@"Sharing Password");
-        v.image = [UIImage systemImageNamed:@"key"];
-        v.secondaryText = WQLocalized(wq_sharing_password() ? @"Fixed" : @"Random each time");
-        cell.contentConfiguration = v;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
     if (indexPath.section == 2 && indexPath.row == 3) {
@@ -12188,7 +12100,7 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
     if (indexPath.section == 2) {
         cell.accessoryType = UITableViewCellAccessoryNone;
         NSInteger row = indexPath.row;
-        // Rows 0-2, 4-6 and 8 are switches; row 3 is Language, row 7 Sharing Password (above).
+        // Rows 0-2, 4-6 and 8 are switches; row 3 is Language (above).
         NSUInteger index = (NSUInteger)(row == 8 ? 6 : row > 3 ? row - 1 : row);
         c.text = WQLocalized(@[@"Allow Deleting", @"Show Item Counts", @"Keep Data Before Restore", @"Reopen Last Folder", @"Check for Updates", @"New Design", @"Show Folder Sizes"][index]);
         c.image = [UIImage systemImageNamed:@[@"trash.slash", @"number", @"clock.arrow.circlepath", @"arrow.uturn.forward", @"arrow.down.circle", @"paintbrush", @"externaldrive"][index]];
@@ -12246,11 +12158,6 @@ UITabBarController *wq_windows_testing_tabs(BOOL atLaunch)
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 2 && indexPath.row == 3) {
         [self.navigationController pushViewController:[WQLanguageViewController new] animated:YES];
-        return;
-    }
-    if (indexPath.section == 2 && indexPath.row == 7) {
-        __weak UITableView *table = tableView;
-        wq_edit_sharing_password(self, ^{ [table reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone]; });
         return;
     }
     if (indexPath.section == 3) {
