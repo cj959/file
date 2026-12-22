@@ -11,6 +11,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <UserNotifications/UserNotifications.h>
 
 static NSDictionary *WQGHKey(void)
 {
@@ -1597,6 +1598,81 @@ static void WQApplyShowChange(UIViewController *from, NSDictionary *ready, NSDic
     });
 }
 
+// Build alerts are local notifications: the app asks GitHub every 15 seconds.
+// iOS pauses that soon after you leave the app; it carries on when you return.
+@interface WQBuildAlerts : NSObject <UNUserNotificationCenterDelegate>
+@end
+@implementation WQBuildAlerts
+// Show the banner even while the app is in front.
+- (void)userNotificationCenter:(UNUserNotificationCenter *)__unused center willPresentNotification:(UNNotification *)__unused notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done
+{
+    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+}
+@end
+
+static void WQBuildNotify(NSString *title, NSString *body, NSString *sha)
+{
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = title;
+    content.body = body;
+    content.sound = UNNotificationSound.defaultSound;
+    [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:
+        [UNNotificationRequest requestWithIdentifier:sha content:content trigger:nil] withCompletionHandler:nil];
+}
+
+// polls counts requests, not minutes, so time spent paused does not use it up.
+static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, UIBackgroundTaskIdentifier task)
+{
+    NSString *address = [NSString stringWithFormat:@"/repos/%@/actions/runs?head_sha=%@", repo, sha];
+    WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *__unused error) {
+        NSArray *runs = [json isKindOfClass:NSDictionary.class] ? json[@"workflow_runs"] : nil;
+        // The app build is what matters; without one, wait for every run.
+        NSArray *wanted = [runs filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"path ENDSWITH %@", @"build.yml"]];
+        if (!wanted.count) wanted = runs;
+        BOOL over = wanted.count > 0;
+        NSMutableArray *results = [NSMutableArray array];
+        for (NSDictionary *run in wanted) {
+            if (![run[@"status"] isEqual:@"completed"]) over = NO;
+            else [results addObject:[NSString stringWithFormat:@"%@: %@", run[@"name"], run[@"conclusion"]]];
+        }
+        // About 3 minutes with no run at all, or about an hour in total.
+        BOOL none = runs && !runs.count && polls >= 12;
+        if (over) WQBuildNotify(@"Build finished", [results componentsJoinedByString:@", "], sha);
+        else if (none) WQBuildNotify(@"No build started", repo, sha);
+        else if (polls >= 240) WQBuildNotify(@"Stopped watching the build", repo, sha);
+        else {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                WQBuildWatch(repo, sha, polls + 1, task);
+            });
+            return;
+        }
+        if (task != UIBackgroundTaskInvalid) [UIApplication.sharedApplication endBackgroundTask:task];
+    });
+}
+
+static void WQBuildOffer(UIViewController *from, NSString *repo, NSString *sha)
+{
+    WQGHChoose(from, @"Committed. Notify you when the build finishes?", @[WQGHChoice(@"Notify Me", ^{
+        static WQBuildAlerts *alerts;
+        if (!alerts) alerts = [WQBuildAlerts new];
+        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+        center.delegate = alerts;
+        [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                              completionHandler:^(BOOL granted, NSError *__unused error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!granted) { WQGHTell(from, @"Notifications are off. Turn them on for WQ Files in Settings."); return; }
+                // Extra time if you leave the app; ended when iOS asks or the watch is done.
+                __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+                task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"WQ build alert" expirationHandler:^{
+                    [UIApplication.sharedApplication endBackgroundTask:task];
+                }];
+                WQBuildWatch(repo, sha, 0, task);
+            });
+        }];
+    })]);
+}
+
 static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *name, NSString *fresh, NSMutableDictionary *state)
 {
     if (state[@"busy"] || state[@"sha"]) return;
@@ -1611,6 +1687,7 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
             state[@"branch"] = fresh ?: ready[@"branch"];
         }
         [(WQGitHubList *)list load];
+        if (!error) WQBuildOffer(list, ready[@"repo"], sha);
     });
 }
 
