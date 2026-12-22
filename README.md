@@ -201,7 +201,6 @@ their parents are outside this reach.
 | [Cache Cleaner](#cache-cleaner) | Cache, temp and crash-log sizes per app, cleaned in one go |
 | [Files](#files) | Browse, edit, move, compress and share files in any app's data |
 | [Viewers and editors](#viewers-and-editors) | Plist, hex, SQLite, media, text and images |
-| [Wi-Fi Sharing](#wi-fi-sharing) | A folder as a web page for a browser on the same Wi-Fi |
 | [Log](#log) | What WQ Files changed, its errors and crash reports |
 | [Settings](#settings) | Switches for deleting, Shortcuts, sizes, updates and the design |
 
@@ -375,25 +374,6 @@ between them.
   INI/TOML, CSS, SQL, Markdown, C/Objective-C, Swift, JavaScript/TypeScript,
   Java/Kotlin, Go, Rust, Python, shell, Ruby and Lua.
 
-### Wi-Fi Sharing
-
-A folder's ••• menu → **Share on Wi-Fi…** opens a web page for that folder in
-any browser on the same Wi-Fi (address and QR code on screen).
-
-- Browse, open and download files, and download folders as ZIP. With **Allow
-  Uploads**, add files by button or drag and drop. A taken name is saved as
-  "name 2"; turn on **Replace Existing Files** to replace the file instead
-  (the old one is kept in File Backups). Folders are never replaced, and
-  nothing is deleted.
-- Password protected: user `wq`, a new random password each time, or a fixed
-  one in **Settings → Sharing Password** (kept in the keychain).
-- It stops when you close the screen or leave WQ Files. The page follows the
-  design and theme.
-
-> [!CAUTION]
-> The connection is **not encrypted**: others on the same network can read
-> the password and the files. Share only on a network you trust.
-
 ### Log
 
 File writes, backups, deletions, restores and errors the app handled, plus
@@ -413,7 +393,7 @@ Log in an issue if you want the cause looked at.
 | **Show Folder Sizes** | Off | Folders, App Data included, show their size, measured in the background with the rows on screen first. Kept for ten minutes; pull down to measure again. Sorting by size uses them once every folder is measured. |
 | **Keep Data Before Restore** | On | Restoring an app or file backup first backs up what's there now, so a failed restore can be undone. Off: that backup is deleted once the restore succeeded. |
 | **Reopen Last Folder** | Off (on for installations from before 0.9.72) | WQ Files starts in the folder you were in, once the startup check has passed. |
-| **Check for Updates** | On | At most twice a day, downloads the public `source.json` from this repository and shows a note on the start screen when a newer version is out. Tapping it opens the release page. On a TrollStore install it offers the release's `WQFiles-trollstore.tipa` instead: **Install with TrollStore** (needs URL Scheme turned on in TrollStore's settings, or iOS opens Magnifier) or **Download in Browser** (TrollStore Lite: always the download). This is the only connection WQ Files makes itself (Wi-Fi Sharing only listens while its screen is open); nothing about the device or its data is sent. Off: WQ Files stays fully offline. |
+| **Check for Updates** | On | At most twice a day, downloads the public `source.json` from this repository and shows a note on the start screen when a newer version is out. Tapping it opens the release page. This is the only connection WQ Files makes itself; nothing about the device or its data is sent. Off: WQ Files stays fully offline. |
 | **New Design** | On | The start screen with container cards and Home, Apps, Clean and Backups tabs; Settings opens from the gear. Off: the classic design, one list with Containers, Tools and Settings. Takes effect right away. |
 | **App Store Icons** | Off | Fetches app icons from Apple; see [App names and icons](#app-names-and-icons). |
 
@@ -551,7 +531,7 @@ shown in place of the result. Two examples are in
 
 ## Themes
 
-**Settings → Theme → Home** picks the start screen's layout: **Default** (glass cards), **Flow** (solid cards with wave lines; the default for new installations) or **Minimal**. An update keeps the layout that was in use. **Settings → Theme** also sets the colors of the new design: **Default**, **Custom Color** (pick one color, WQ Files derives the rest) or a theme you import. **Plain Background** works with all of them, and **Colored Cards** (on by default) tints the start screen's cards in the color of their icon. A theme also colors the Wi-Fi Sharing page.
+**Settings → Theme → Home** picks the start screen's layout: **Default** (glass cards), **Flow** (solid cards with wave lines; the default for new installations) or **Minimal**. An update keeps the layout that was in use. **Settings → Theme** also sets the colors of the new design: **Default**, **Custom Color** (pick one color, WQ Files derives the rest) or a theme you import. **Plain Background** works with all of them, and **Colored Cards** (on by default) tints the start screen's cards in the color of their icon.
 
 A theme is a small JSON file with the extension `.wqtheme`. Open one with WQ Files (share sheet or Files app) or use **Import Theme…**; **Export Current Colors…** writes the colors you use now as a starting point. WQ Files comes with the two themes in [`themes/`](themes) (Midnight and Sunset) built in; an imported theme with the same name replaces the built-in one.
 
