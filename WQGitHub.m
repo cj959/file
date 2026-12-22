@@ -1161,12 +1161,57 @@ UIViewController *wq_github_controller(void)
 @interface WQRemote : NSObject
 @property (nonatomic) BOOL on;
 @property (nonatomic, copy) NSString *status;
-@property (nonatomic, copy) NSDictionary *clients;
-@property (nonatomic, copy) NSArray *blocked;
 @property (nonatomic, strong) NSMutableArray<NSString *> *log;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *pending;
 @property (nonatomic, strong) NSMutableDictionary *decisions;
+// id -> what the request would touch, as it was when it arrived.
+@property (nonatomic, strong) NSMutableDictionary *seen;
 @end
+
+static NSArray<NSString *> *WQRemoteRepoBranch(NSString *repoBranch);
+
+static BOOL WQRemoteChanges(NSDictionary *command)
+{
+    return [@[@"write", @"mkdir", @"delete", @"move"] containsObject:WQGHText(command[@"cmd"])];
+}
+
+// The entries a change replaces or removes: at or inside path and to, or a file standing where a folder must be.
+static NSDictionary *WQRemoteTouched(NSDictionary *files, NSDictionary *command)
+{
+    NSMutableDictionary *touched = [NSMutableDictionary dictionary];
+    for (NSString *name in @[@"path", @"to"]) {
+        NSString *path = WQGHText(command[name]);
+        if (!path.length) continue;
+        for (NSString *key in WQGHUnder(files, path)) touched[key] = files[key][@"sha"];
+        for (NSString *up = path.stringByDeletingLastPathComponent; up.length; up = up.stringByDeletingLastPathComponent)
+            if (files[up]) touched[up] = files[up][@"sha"];
+    }
+    return touched;
+}
+
+// Why a change would do more than its title says, or nil.
+static NSString *WQRemoteProblem(NSDictionary *files, NSDictionary *command)
+{
+    NSString *cmd = WQGHText(command[@"cmd"]), *path = WQGHText(command[@"path"]);
+    NSString *target = [cmd isEqualToString:@"move"] ? WQGHText(command[@"to"]) : path;
+    if ([cmd isEqualToString:@"delete"]) return nil;
+    for (NSString *up = target.stringByDeletingLastPathComponent; up.length; up = up.stringByDeletingLastPathComponent)
+        if (files[up]) return [NSString stringWithFormat:@"%@ is a file, not a folder.", up];
+    if ([cmd isEqualToString:@"write"]) {
+        for (NSString *key in WQGHUnder(files, path))
+            if (![key isEqualToString:path]) return @"That is a folder. Writing would replace all of it.";
+        NSDictionary *old = files[path];
+        if (old && (![old[@"type"] isEqual:@"blob"] || [old[@"mode"] isEqual:@"120000"])) return @"That is a link or submodule, not a file.";
+    }
+    return nil;
+}
+
+// Control and direction characters can make a title read as something else.
+static BOOL WQRemotePlain(NSString *text)
+{
+    return [text rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound
+        && [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound;
+}
 
 @implementation WQRemote {
     AVAudioPlayer *_player;
@@ -1183,21 +1228,89 @@ UIViewController *wq_github_controller(void)
         shared.log = [NSMutableArray array];
         shared.pending = [NSMutableArray array];
         shared.decisions = [NSMutableDictionary dictionary];
+        shared.seen = [NSMutableDictionary dictionary];
         shared.status = @"Off";
+        [shared restore];
     });
     return shared;
 }
 
 + (NSString *)relay { return [NSUserDefaults.standardUserDefaults stringForKey:@"wqRemoteRelay"] ?: @""; }
 
+// Keys live in the Keychain. Preferences are used only if the Keychain refuses.
++ (NSDictionary *)keyQuery:(NSString *)name
+{
+    return @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+             (__bridge id)kSecAttrService: @"wqfiles.remote", (__bridge id)kSecAttrAccount: name};
+}
+
++ (void)storeKey:(NSString *)key named:(NSString *)name
+{
+    SecItemDelete((__bridge CFDictionaryRef)[self keyQuery:name]);
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:name];
+    if (!key) return;
+    NSMutableDictionary *item = [[self keyQuery:name] mutableCopy];
+    item[(__bridge id)kSecValueData] = [key dataUsingEncoding:NSUTF8StringEncoding];
+    item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+    if (SecItemAdd((__bridge CFDictionaryRef)item, NULL) != errSecSuccess)
+        [NSUserDefaults.standardUserDefaults setObject:key forKey:name];
+}
+
 + (NSString *)keyNamed:(NSString *)name
 {
+    NSMutableDictionary *query = [[self keyQuery:name] mutableCopy];
+    query[(__bridge id)kSecReturnData] = @YES;
+    CFTypeRef result = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &result) == errSecSuccess)
+        return [[NSString alloc] initWithData:CFBridgingRelease(result) encoding:NSUTF8StringEncoding];
     NSString *key = [NSUserDefaults.standardUserDefaults stringForKey:name];
-    if (!key) {
+    if (!key)
         key = [[NSUUID.UUID.UUIDString stringByAppendingString:NSUUID.UUID.UUIDString] stringByReplacingOccurrencesOfString:@"-" withString:@""];
-        [NSUserDefaults.standardUserDefaults setObject:key forKey:name];
-    }
+    [self storeKey:key named:name];
     return key;
+}
+
+// Waiting requests survive closing the app.
+- (void)save
+{
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"pending": self.pending, @"seen": self.seen} options:0 error:NULL];
+    [NSUserDefaults.standardUserDefaults setObject:data forKey:@"wqRemoteQueue"];
+}
+
+- (void)restore
+{
+    NSData *data = [NSUserDefaults.standardUserDefaults dataForKey:@"wqRemoteQueue"];
+    NSDictionary *queue = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    [self.pending addObjectsFromArray:queue[@"pending"] ?: @[]];
+    [self.seen addEntriesFromDictionary:queue[@"seen"] ?: @{}];
+    for (NSDictionary *command in self.pending) self.decisions[command[@"id"]] = @"pending";
+}
+
+// Records what the change would touch, so Accept can tell if it has changed since.
+- (void)look:(NSDictionary *)command
+{
+    NSArray<NSString *> *where = WQRemoteRepoBranch(WQGHText(command[@"repo"]));
+    if (!where) return;
+    WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/git/trees/%@?recursive=1", where[0], WQGHQuery(where[1])], nil, NO,
+        ^(id tree, NSString *error) {
+        if (error || [tree[@"truncated"] boolValue] || ![self.pending containsObject:command]) return;
+        NSMutableDictionary *files = [NSMutableDictionary dictionary];
+        for (NSDictionary *entry in tree[@"tree"])
+            if (![entry[@"type"] isEqualToString:@"tree"]) files[entry[@"path"]] = entry;
+        self.seen[command[@"id"]] = WQRemoteTouched(files, command);
+        [self save];
+    });
+}
+
+- (void)change:(NSDictionary *)command message:(NSString *)message seen:(NSDictionary *)seen plan:(WQGHPlan)plan
+{
+    NSArray<NSString *> *where = WQRemoteRepoBranch(WQGHText(command[@"repo"]));
+    id identifier = command[@"id"];
+    WQGHCommit(where[0], where[1], message, ^NSArray *(NSDictionary *files, NSString **problem) {
+        *problem = WQRemoteProblem(files, command);
+        if (!*problem && ![WQRemoteTouched(files, command) isEqual:seen]) *problem = @"The files changed since this was asked. Ask again.";
+        return *problem ? nil : plan(files, problem);
+    }, ^(NSString *error) { [self reply:identifier result:@{@"ok": error ? @NO : @YES, @"error": error ?: @""}]; });
 }
 
 // A looping second of silence keeps iOS from suspending the app.
@@ -1264,9 +1377,8 @@ UIViewController *wq_github_controller(void)
             return;
         }
         self.status = @"Online";
-        self.clients = json[@"clients"];
-        self.blocked = json[@"blocked"];
-        for (NSDictionary *command in json[@"commands"]) [self receive:command];
+        for (id command in json[@"commands"])
+            if ([command isKindOfClass:NSDictionary.class]) [self receive:command];
         [self poll:generation];
     }];
 }
@@ -1274,7 +1386,12 @@ UIViewController *wq_github_controller(void)
 - (void)reply:(id)identifier result:(NSDictionary *)result
 {
     // An accepted request was already answered "pending": keep its outcome for "check".
-    if (identifier && self.decisions[identifier]) { self.decisions[identifier] = result; return; }
+    if (identifier && self.decisions[identifier]) {
+        if (![result[@"ok"] boolValue])
+            [self.log insertObject:[NSString stringWithFormat:@"Failed: %@", result[@"error"]] atIndex:0];
+        self.decisions[identifier] = result;
+        return;
+    }
     [self send:@"/result" body:@{@"id": identifier ?: @"", @"result": result} done:^(NSDictionary *__unused json) {}];
 }
 
@@ -1292,34 +1409,52 @@ static NSArray<NSString *> *WQRemoteRepoBranch(NSString *repoBranch)
 {
     NSString *cmd = WQGHText(command[@"cmd"]);
     id identifier = command[@"id"];
+    if (![identifier isKindOfClass:NSString.class] || self.decisions[identifier]) return;
     if ([cmd isEqualToString:@"check"]) {
-        id state = self.decisions[WQGHText(command[@"request"])];
+        NSString *request = WQGHText(command[@"request"]);
+        id state = self.decisions[request];
         [self reply:identifier result:@{@"ok": state ? @YES : @NO, @"state": state ?: @"unknown"}];
-    } else {
-        if (self.pending.count >= 50) { [self reply:identifier result:@{@"ok": @NO, @"error": @"Too many requests waiting."}]; return; }
-        [self reply:identifier result:@{@"ok": @YES, @"state": @"pending", @"request": identifier ?: @""}];
-        [self.pending addObject:command];
-        self.decisions[identifier] = @"pending";
+        // A finished answer is handed out once.
+        if (state && ![state isEqual:@"pending"] && ![state isEqual:@"accepted"]) [self.decisions removeObjectForKey:request];
+        return;
     }
+    for (NSString *name in @[@"cmd", @"repo", @"path", @"to"])
+        if (!WQRemotePlain(WQGHText(command[name]))) { [self reply:identifier result:@{@"ok": @NO, @"error": @"Hidden characters are not allowed."}]; return; }
+    if (self.pending.count >= 50) { [self reply:identifier result:@{@"ok": @NO, @"error": @"Too many requests waiting."}]; return; }
+    [self reply:identifier result:@{@"ok": @YES, @"state": @"pending", @"request": identifier}];
+    [self.pending addObject:command];
+    self.decisions[identifier] = @"pending";
+    [self save];
+    if (WQRemoteChanges(command)) [self look:command];
 }
 
 // Only the buttons on this phone call these two.
-- (void)accept:(NSDictionary *)command
+- (NSString *)accept:(NSDictionary *)command
 {
-    if (![self.pending containsObject:command]) return;
+    if (![self.pending containsObject:command]) return nil;
+    if (WQRemoteChanges(command) && !self.seen[command[@"id"]]) {
+        [self look:command];
+        return @"Still reading the files. Try again in a moment. If this repeats, reject it.";
+    }
+    NSDictionary *seen = self.seen[command[@"id"]];
     [self.pending removeObject:command];
+    [self.seen removeObjectForKey:command[@"id"]];
+    [self save];
     self.decisions[command[@"id"]] = @"accepted";
-    [self run:command];
+    [self run:command seen:seen];
+    return nil;
 }
 
 - (void)reject:(NSDictionary *)command
 {
     if (![self.pending containsObject:command]) return;
     [self.pending removeObject:command];
+    [self.seen removeObjectForKey:command[@"id"]];
+    [self save];
     self.decisions[command[@"id"]] = @"rejected";
 }
 
-- (void)run:(NSDictionary *)command
+- (void)run:(NSDictionary *)command seen:(NSDictionary *)seen
 {
     NSString *cmd = WQGHText(command[@"cmd"]), *path = WQGHText(command[@"path"]);
     id identifier = command[@"id"];
@@ -1362,37 +1497,37 @@ static NSArray<NSString *> *WQRemoteRepoBranch(NSString *repoBranch)
         NSData *data = [[NSData alloc] initWithBase64EncodedString:WQGHText(command[@"data"]) options:0];
         NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
         if (!text) { [self reply:identifier result:@{@"ok": @NO, @"error": @"data must be base64 text."}]; return; }
-        WQGHCommit(repo, branch, [@"Remote: update " stringByAppendingString:path], ^NSArray *(NSDictionary *files, NSString **__unused problem) {
+        [self change:command message:[@"Update " stringByAppendingString:path] seen:seen plan: ^NSArray *(NSDictionary *files, NSString **__unused problem) {
             return @[@{@"path": path, @"mode": files[path][@"mode"] ?: @"100644", @"type": @"blob", @"content": text}];
-        }, ^(NSString *error) { [self reply:identifier result:@{@"ok": error ? @NO : @YES, @"error": error ?: @""}]; });
+        }];
         return;
     }
 
     if ([cmd isEqualToString:@"mkdir"]) {
         if (!path.length) { [self reply:identifier result:@{@"ok": @NO, @"error": @"Give a folder path."}]; return; }
         NSString *keep = [path stringByAppendingString:@"/.gitkeep"];
-        WQGHCommit(repo, branch, [@"Remote: create " stringByAppendingString:path], ^NSArray *(NSDictionary *files, NSString **problem) {
+        [self change:command message:[@"Create " stringByAppendingString:path] seen:seen plan: ^NSArray *(NSDictionary *files, NSString **problem) {
             if (WQGHUnder(files, path).count) { *problem = @"Something with that name already exists."; return nil; }
             return @[@{@"path": keep, @"mode": @"100644", @"type": @"blob", @"content": @""}];
-        }, ^(NSString *error) { [self reply:identifier result:@{@"ok": error ? @NO : @YES, @"error": error ?: @""}]; });
+        }];
         return;
     }
 
     if ([cmd isEqualToString:@"delete"]) {
         if (!path.length) { [self reply:identifier result:@{@"ok": @NO, @"error": @"Give a path."}]; return; }
-        WQGHCommit(repo, branch, [@"Remote: delete " stringByAppendingString:path], ^NSArray *(NSDictionary *files, NSString **problem) {
+        [self change:command message:[@"Delete " stringByAppendingString:path] seen:seen plan: ^NSArray *(NSDictionary *files, NSString **problem) {
             NSMutableArray *changes = [NSMutableArray array];
             for (NSString *old in WQGHUnder(files, path)) [changes addObject:WQGHEntry(old, files[old], NSNull.null)];
             if (!changes.count) *problem = @"Nothing there to delete.";
             return changes;
-        }, ^(NSString *error) { [self reply:identifier result:@{@"ok": error ? @NO : @YES, @"error": error ?: @""}]; });
+        }];
         return;
     }
 
     if ([cmd isEqualToString:@"move"]) {
         NSString *to = WQGHText(command[@"to"]);
         if (!path.length || !to.length || !WQGHGoodPath(to)) { [self reply:identifier result:@{@"ok": @NO, @"error": @"Give path and to."}]; return; }
-        WQGHCommit(repo, branch, [NSString stringWithFormat:@"Remote: move %@ to %@", path, to], ^NSArray *(NSDictionary *files, NSString **problem) {
+        [self change:command message:[NSString stringWithFormat:@"Move %@ to %@", path, to] seen:seen plan: ^NSArray *(NSDictionary *files, NSString **problem) {
             if (WQGHUnder(files, to).count) { *problem = @"Something with that name already exists."; return nil; }
             NSMutableArray *changes = [NSMutableArray array];
             for (NSString *old in WQGHUnder(files, path)) {
@@ -1402,7 +1537,7 @@ static NSArray<NSString *> *WQRemoteRepoBranch(NSString *repoBranch)
             }
             if (!changes.count) *problem = @"Nothing there to move.";
             return changes;
-        }, ^(NSString *error) { [self reply:identifier result:@{@"ok": error ? @NO : @YES, @"error": error ?: @""}]; });
+        }];
         return;
     }
 
@@ -1410,23 +1545,24 @@ static NSArray<NSString *> *WQRemoteRepoBranch(NSString *repoBranch)
 }
 
 
-// Shows the file as it is now beside exactly what accepting would write.
-static void WQRemoteReview(UIViewController *from, NSDictionary *command, NSString *title)
+// Shows every file affected and, for a write, the new text beside the current one.
+static void WQRemoteReview(UIViewController *from, NSDictionary *command, NSDictionary *seen, NSString *title)
 {
-    NSString *cmd = WQGHText(command[@"cmd"]);
-    if (![cmd isEqualToString:@"write"]) { WQGHShowText(from, title, WQGHText(command[@"repo"])); return; }
+    NSString *cmd = WQGHText(command[@"cmd"]), *repo = WQGHText(command[@"repo"]);
+    NSString *affected = seen ? [[seen.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@"\n"]
+        : WQRemoteChanges(command) ? @"(not loaded yet)" : @"(read only)";
+    NSString *top = [NSString stringWithFormat:@"%@\n%@\n\n=== EXISTING FILES AFFECTED\n%@", title, repo, affected];
+    NSArray<NSString *> *where = WQRemoteRepoBranch(repo);
+    if (![cmd isEqualToString:@"write"] || !where) { WQGHShowText(from, title, top); return; }
     NSData *data = [[NSData alloc] initWithBase64EncodedString:WQGHText(command[@"data"]) options:0];
     NSString *proposed = (data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil) ?: @"(not text)";
-    NSString *where = WQGHText(command[@"repo"]);
-    NSRange at = [where rangeOfString:@"@"];
-    if (at.location == NSNotFound) return;
-    NSString *address = [NSString stringWithFormat:@"/repos/%@/contents/%@?ref=%@", [where substringToIndex:at.location],
-        WQGHEscape(WQGHText(command[@"path"])), WQGHQuery([where substringFromIndex:at.location + 1])];
+    NSString *address = [NSString stringWithFormat:@"/repos/%@/contents/%@?ref=%@", where[0],
+        WQGHEscape(WQGHText(command[@"path"])), WQGHQuery(where[1])];
     WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *error) {
         NSString *encoded = [json isKindOfClass:NSDictionary.class] ? json[@"content"] : nil;
         NSData *old = encoded ? [[NSData alloc] initWithBase64EncodedString:encoded options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
         NSString *current = (old ? [[NSString alloc] initWithData:old encoding:NSUTF8StringEncoding] : nil) ?: error ?: @"(none)";
-        WQGHShowText(from, title, [NSString stringWithFormat:@"=== PROPOSED\n%@\n\n=== CURRENT\n%@", proposed, current]);
+        WQGHShowText(from, title, [NSString stringWithFormat:@"%@\n\n=== PROPOSED\n%@\n\n=== CURRENT\n%@", top, proposed, current]);
     });
 }
 
@@ -1452,10 +1588,21 @@ static void WQRemoteShow(UIViewController *from)
             NSString *what = [NSString stringWithFormat:@"%@ %@", WQGHText(command[@"cmd"]), WQGHText(command[@"path"])];
             if ([command[@"cmd"] isEqual:@"move"]) what = [what stringByAppendingFormat:@" → %@", WQGHText(command[@"to"])];
             NSString *where = WQGHText(command[@"repo"]);
+            NSString *warning = @"";
+            if (WQRemoteChanges(command))
+                for (NSString *name in @[@"path", @"to"]) {
+                    NSString *path = WQGHText(command[name]).lowercaseString;
+                    if ([path hasPrefix:@".github"] || [path hasSuffix:@".sh"] || [path hasSuffix:@".m"] || [path hasPrefix:@"relay"])
+                        warning = @"\nChanges code or the build. It could remove this approval step. Read it all.";
+                }
             [rows addObject:WQGHRow([@"Request: " stringByAppendingString:what], where, ^(UIViewController *list) {
-                WQGHChoose(list, [NSString stringWithFormat:@"%@\n%@", what, where], @[
-                    WQGHChoice(@"View", ^{ WQRemoteReview(list, command, what); }),
-                    WQGHChoice(@"Accept", ^{ [remote accept:command]; [(WQGitHubList *)list load]; }),
+                WQGHChoose(list, [NSString stringWithFormat:@"%@\n%@%@", what, where, warning], @[
+                    WQGHChoice(@"View", ^{ WQRemoteReview(list, command, remote.seen[command[@"id"]], what); }),
+                    WQGHChoice(@"Accept", ^{
+                        NSString *wait = [remote accept:command];
+                        if (wait) WQGHTell(list, wait);
+                        [(WQGitHubList *)list load];
+                    }),
                     WQGHChoice(@"Reject", ^{ [remote reject:command]; [(WQGitHubList *)list load]; })]);
             })];
         }
@@ -1468,20 +1615,19 @@ static void WQRemoteShow(UIViewController *from)
             WQGHTell(list, @"Copied.");
         })];
         [rows addObject:WQGHRow(@"New Ask Key", @"Then update ASK_KEY in the Worker", ^(UIViewController *list) {
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"wqRemoteAskKey"];
+            [WQRemote storeKey:nil named:@"wqRemoteAskKey"];
             UIPasteboard.generalPasteboard.string = [WQRemote keyNamed:@"wqRemoteAskKey"];
             WQGHTell(list, @"New key copied.");
         })];
-        for (NSString *name in remote.clients) {
-            BOOL kicked = [remote.blocked containsObject:name];
-            long ago = (long)(NSDate.date.timeIntervalSince1970 - [remote.clients[name] doubleValue] / 1000);
-            [rows addObject:WQGHRow(name, [NSString stringWithFormat:@"%@ %ld s ago. Tap to %@.", kicked ? @"Kicked, seen" : @"Seen", ago,
-                kicked ? @"allow" : @"kick"], ^(UIViewController *list) {
-                [remote send:@"/kick" body:@{@"name": name, @"block": kicked ? @NO : @YES} done:^(NSDictionary *__unused json) {
-                    [(WQGitHubList *)list load];
-                }];
-            })];
-        }
+        [rows addObject:WQGHRow(@"New Phone Key", @"Then update KEY in the Worker", ^(UIViewController *list) {
+            [WQRemote storeKey:nil named:@"wqRemoteKey"];
+            UIPasteboard.generalPasteboard.string = [WQRemote keyNamed:@"wqRemoteKey"];
+            WQGHTell(list, @"New key copied.");
+        })];
+        if (remote.pending.count) [rows addObject:WQGHRow(@"Reject All", @"Every waiting request", ^(UIViewController *list) {
+            for (NSDictionary *command in [remote.pending copy]) [remote reject:command];
+            [(WQGitHubList *)list load];
+        })];
         for (NSString *line in remote.log) [rows addObject:WQGHRow(line, @"Activity", ^(UIViewController *__unused list) {})];
         done(rows, nil);
     });
