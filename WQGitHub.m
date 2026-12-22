@@ -1224,8 +1224,10 @@ static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branc
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo, weakSelf.branch); })];
     self.navigationItem.rightBarButtonItems = @[
-        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] menu:[UIMenu menuWithChildren:@[file, folder, upload]]],
-        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:more]],
+        // Two buttons only: with a third, the bar can run out of room and hide one.
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[UIMenu menuWithChildren:
+            [@[[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[file, folder, upload]]]
+                arrayByAddingObjectsFromArray:more]]],
         [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"doc.on.clipboard"] style:UIBarButtonItemStylePlain
             target:self action:@selector(wqPaste)]];
 }
