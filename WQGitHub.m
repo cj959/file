@@ -957,14 +957,9 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
                         [actions addObject:WQGHChoice(@"Compare with Current", ^{
                             WQGHSend(@"GET", [NSString stringWithFormat:@"%@/compare/%@...%@", api, base, safe], nil, NO, ^(id diff, NSString *e) {
                                 NSMutableString *out = [NSMutableString stringWithString:e ?: @""];
-                                if (!e) [out appendFormat:@"%@ ahead, %@ behind
-
-", diff[@"ahead_by"], diff[@"behind_by"]];
+                                if (!e) [out appendFormat:@"%@ ahead, %@ behind\n\n", diff[@"ahead_by"], diff[@"behind_by"]];
                                 for (NSDictionary *f in diff[@"files"])
-                                    [out appendFormat:@"=== %@ (%@)
-%@
-
-", f[@"filename"], f[@"status"], WQGHText(f[@"patch"])];
+                                    [out appendFormat:@"=== %@ (%@)\n%@\n\n", f[@"filename"], f[@"status"], WQGHText(f[@"patch"])];
                                 WQGHShowText(list, name, out);
                             });
                         })];
