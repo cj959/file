@@ -1625,8 +1625,7 @@ static BOOL WQPatchFree(NSDictionary *job, NSString *path)
 
 static void WQCopyForClaude(UIViewController *from, NSString *text)
 {
-    UIPasteboard.generalPasteboard.string = text;
-    BOOL copied = [UIPasteboard.generalPasteboard.string isEqualToString:text];
+    BOOL copied = WQReportCopy(UIPasteboard.generalPasteboard, text);
     WQGHTell(from, copied ? @"Copied. Paste it into Claude." : @"Could not copy to the clipboard.");
 }
 

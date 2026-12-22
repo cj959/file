@@ -26,6 +26,13 @@ static inline NSString *WQReportRedact(NSString *text)
     return text;
 }
 
+// Writes, then reads back: the pasteboard reports no error of its own.
+static inline BOOL WQReportCopy(id pasteboard, NSString *text)
+{
+    [pasteboard setValue:text forKey:@"string"];
+    return [[pasteboard valueForKey:@"string"] isEqual:text];
+}
+
 // Keeps the start and, mostly, the end: that is where a build log fails.
 static inline NSString *WQReportBound(NSString *text, NSUInteger most)
 {

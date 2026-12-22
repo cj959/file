@@ -4,11 +4,13 @@ Check an item only after its acceptance criteria are implemented, tested and ver
 
 - [ ] **1. Copy build failure details for Claude.** One button copies build errors, commit and changed files. Real data only, missing fields labelled, secrets redacted, size bounded, copy success or failure shown.
   - Done: code, host tests for the text.
-  - Remaining: macOS test suite and iOS build, clipboard failure path, check on a device against a failed build.
+  - Verified: macOS test suite and iOS build passed on `e99f08e`. Clipboard failure has a host test.
+  - Remaining: check on a device against a failed build.
 - [ ] **2. Copy patch rejection details for Claude.** Same rules; the real reason plus current file path and line context.
   - Done: code, host tests for the text.
   - Fixed: redaction no longer blanks calls such as `token = WQGHToken()` in patch context. `WQReportTests` pass on Linux (GNUstep).
-  - Remaining: macOS test suite and iOS build, clipboard failure path, check on a device with a refused patch.
+  - Verified: macOS test suite and iOS build passed on `e99f08e`. Clipboard failure has a host test.
+  - Remaining: check on a device with a refused patch.
 - [ ] **3. Red/green diff preview.** Additions and removals before applying, file navigation, enough context.
 - [ ] **4. Apply, build, and offer merge.** New branch, build and tests, merge offered only after success. Never auto-merge a failed or unverified build.
 - [ ] **5. Apply from an agent's branch.** Source and target, changed files, diff, safe conflict handling. No patch file needed.

@@ -1,6 +1,18 @@
 #import "../WQReport.h"
 #include <assert.h>
 
+@interface FakeBoard : NSObject {
+    NSString *_string;
+    BOOL _refuses;
+}
+@property (nonatomic, copy) NSString *string;
+@property (nonatomic) BOOL refuses;
+@end
+@implementation FakeBoard
+@synthesize string = _string, refuses = _refuses;
+- (void)setString:(NSString *)text { if (!_refuses) _string = [text copy]; }
+@end
+
 static BOOL Has(NSString *text, NSString *part) { return [text rangeOfString:part].location != NSNotFound; }
 
 int main(void)
@@ -37,6 +49,10 @@ int main(void)
         assert(Has(ctx, @"None of those lines") && !Has(ctx, @"1: one"));
         assert(!Has(WQReportContext(@"x/.env", lines, lines, 1), @"alpha"));
         assert(Has(WQReportRejected(@"o/r", nil, nil, @"p", @"why", nil), @"context: (not available)"));
+        FakeBoard *board = [[FakeBoard alloc] init];
+        assert(WQReportCopy(board, @"report"));
+        board.refuses = YES;
+        assert(!WQReportCopy(board, @"another"));
         puts("WQReportTests: PASS");
     }
     return 0;
