@@ -81,6 +81,14 @@ int main(void)
         history = WQHistorySet(history, @"2", @"undone", [NSNumber numberWithBool:YES]);
         assert([[WQHistoryFind(history, @"o/r", nil) objectForKey:@"commit"] isEqual:@"1"]);
         assert(!WQHistoryFind(history, @"o/r", @"2") && !WQHistoryFind(history, @"other", nil));
+        NSDictionary *older = [NSDictionary dictionaryWithObjectsAndKeys:@"s", @"head_sha", @"Build", @"name",
+            @"1", @"id", @"failure", @"conclusion", nil];
+        NSDictionary *newer = [NSDictionary dictionaryWithObjectsAndKeys:@"s", @"head_sha", @"Build", @"name",
+            @"2", @"id", [NSNull null], @"conclusion", @"in_progress", @"status", nil];
+        NSDictionary *answer = [NSDictionary dictionaryWithObject:[NSArray arrayWithObjects:older, newer, nil]
+                                                           forKey:@"workflow_runs"];
+        assert([WQHistoryBuild(answer, @"s") isEqual:@"Build: in_progress"]);
+        assert(!WQHistoryBuild(answer, @"other") && !WQHistoryBuild(nil, @"s"));
         NSString *clean = WQReportRedact(secrets);
         assert(!Has(clean, @"ghp_") && !Has(clean, @"dXNl") && !Has(clean, @"hunter2") && !Has(clean, @"pa55") && !Has(clean, @"MIIE"));
         assert(Has(WQReportRedact(@"a.m:3: error: expected ';'"), @"a.m:3: error: expected ';'"));

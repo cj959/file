@@ -488,6 +488,7 @@ static NSDictionary *WQGHMenuRow(NSString *title, NSString *detail, WQGHTap tap,
     cell.textLabel.text = row[@"title"];
     cell.textLabel.numberOfLines = 2;
     cell.detailTextLabel.text = row[@"detail"];
+    cell.detailTextLabel.numberOfLines = 0;
     return cell;
 }
 
@@ -628,6 +629,7 @@ static void WQPatchHistorySave(NSArray *history)
 }
 
 static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit);
+static void WQPatchList(UIViewController *from, NSString *repo);
 
 // The tree changes of an undo plan.
 static NSArray *WQUndoEntries(NSDictionary *plan)
@@ -1575,6 +1577,7 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
                 @"application/vnd.github+json", [weakSelf.repo.lastPathComponent stringByAppendingString:@".zip"]);
         }),
         item(@"Pull Requests", @"arrow.triangle.pull", ^{ WQGHShowPulls(weakSelf, weakSelf.repo, weakSelf.branch); }),
+        item(@"Patch History", @"list.bullet.rectangle", ^{ WQPatchList(weakSelf, weakSelf.repo); }),
         item(@"Undo Last Patch", @"arrow.uturn.backward", ^{ WQPatchUndo(weakSelf, weakSelf.repo, nil); }),
         item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
@@ -2559,7 +2562,7 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
         else {
             state[@"sha"] = sha;
             WQPatchHistorySave(WQHistoryAdd(WQPatchHistory(), @{@"repo": ready[@"repo"], @"branch": fresh ?: ready[@"branch"],
-                @"commit": sha, @"name": name, @"date": @(NSDate.date.timeIntervalSince1970),
+                @"commit": sha, @"base": ready[@"parent"], @"name": name, @"date": @(NSDate.date.timeIntervalSince1970),
                 @"files": [ready[@"changes"] valueForKey:@"path"]}));
             state[@"branch"] = fresh ?: ready[@"branch"];
             if (fresh) {
@@ -2830,6 +2833,62 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     });
 }
 
+static NSString *WQPatchWhen(id seconds)
+{
+    return [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:[seconds doubleValue]]
+        dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
+}
+
+// One recorded patch. The build result is asked for each time and the last
+// answer kept, so it can still be read without a connection.
+static void WQPatchDetail(UIViewController *from, NSString *repo, NSString *sha)
+{
+    WQGHPush(from, @"Patch", ^(WQGHRows done) {
+        WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/actions/runs?head_sha=%@&per_page=100", repo, sha], nil, NO,
+            ^(id json, NSString *error) {
+            NSString *build = WQHistoryBuild(json, sha);
+            if (build) WQPatchHistorySave(WQHistorySet(WQPatchHistory(), sha, @"build", build));
+            NSDictionary *entry = nil;
+            for (NSDictionary *one in WQPatchHistory())
+                if (!entry && [one[@"commit"] isEqual:sha]) entry = one;
+            if (!entry) { done(@[], @"This patch is no longer recorded."); return; }
+            void (^nothing)(UIViewController *) = ^(UIViewController *__unused list) {};
+            NSString *state = [entry[@"undone"] boolValue]
+                ? [@"Undone " stringByAppendingString:WQPatchWhen(entry[@"undoneDate"])] : @"Applied";
+            NSMutableArray *rows = [NSMutableArray arrayWithObjects:
+                WQGHRow(entry[@"name"], [NSString stringWithFormat:@"%@ · %@", WQPatchWhen(entry[@"date"]), state], nothing),
+                WQGHRow(@"Revision", [NSString stringWithFormat:@"%@ on %@, after %@", sha, entry[@"branch"],
+                    entry[@"base"] ?: @"(not recorded)"], nothing),
+                WQGHRow(@"Build and Tests", entry[@"build"] ?: @"No result recorded", ^(UIViewController *list) {
+                    WQBuildResult(list, repo, entry[@"branch"], sha);
+                }), nil];
+            if (![entry[@"undone"] boolValue])
+                [rows addObject:WQGHRow(@"Undo This Patch", @"See what changes back first", ^(UIViewController *list) {
+                    WQPatchUndo(list, repo, sha);
+                })];
+            for (NSString *path in entry[@"files"])
+                [rows addObject:WQGHRow(path, @"Affected file", nothing)];
+            done(rows, error ? [@"Build result not refreshed: " stringByAppendingString:error] : nil);
+        });
+    });
+}
+
+static void WQPatchList(UIViewController *from, NSString *repo)
+{
+    WQGHPush(from, @"Patch History", ^(WQGHRows done) {
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSDictionary *entry in WQPatchHistory()) {
+            if (![entry[@"repo"] isEqual:repo]) continue;
+            NSString *sha = entry[@"commit"];
+            NSString *detail = [NSString stringWithFormat:@"%@ · %@ on %@ · %lu file(s)%@\n%@", WQPatchWhen(entry[@"date"]),
+                [sha substringToIndex:7], entry[@"branch"], (unsigned long)[entry[@"files"] count],
+                [entry[@"undone"] boolValue] ? @" · Undone" : @"", entry[@"build"] ?: @"Build: not checked yet"];
+            [rows addObject:WQGHRow(entry[@"name"], detail, ^(UIViewController *list) { WQPatchDetail(list, repo, sha); })];
+        }
+        done(rows, rows.count ? nil : @"No patches have been applied from this device yet.");
+    });
+}
+
 // Undoes a recorded patch with one new commit, after showing what changes back.
 static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit)
 {
@@ -2866,9 +2925,7 @@ static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit
                                 NSMutableDictionary *plan = [WQUndoPlan(before, after, now) mutableCopy];
                                 plan[@"git"] = git;
                                 NSArray *blocked = plan[@"blocked"], *changes = plan[@"changes"];
-                                NSString *when = [NSDateFormatter localizedStringFromDate:
-                                    [NSDate dateWithTimeIntervalSince1970:[entry[@"date"] doubleValue]]
-                                    dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
+                                NSString *when = WQPatchWhen(entry[@"date"]);
                                 NSMutableArray *rows = [NSMutableArray arrayWithObject:WQGHRow(name,
                                     [NSString stringWithFormat:@"%@ on %@ · %@", [sha substringToIndex:7], branch, when],
                                     ^(UIViewController *__unused list) {})];
@@ -2889,7 +2946,8 @@ static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit
                                             }
                                             return WQUndoEntries(latest);
                                         }, ^{
-                                            WQPatchHistorySave(WQHistorySet(WQPatchHistory(), sha, @"undone", @YES));
+                                            WQPatchHistorySave(WQHistorySet(WQHistorySet(WQPatchHistory(), sha, @"undone", @YES),
+                                                sha, @"undoneDate", @(NSDate.date.timeIntervalSince1970)));
                                             undone = YES;
                                             [(WQGitHubList *)list load];
                                         });

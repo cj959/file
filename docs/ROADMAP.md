@@ -33,3 +33,7 @@ Check an item only after its acceptance criteria are implemented, tested and ver
   - Limits: only patches applied from this device after this change; a squash or rebase elsewhere removes the recorded commit.
   - Remaining: macOS test suite and iOS build (the screen has not been compiled), then check on a device.
 - [ ] **7. Patch history.** Patches, timestamps, files, revisions, build and test results.
+  - Done: repository menu → Patch History. Each patch shows time, branch, commits, files, build result (refreshed when opened and kept) and undo state.
+  - Verified: record and build summary tests in `WQReportTests` on Linux (GNUstep).
+  - Limits: only patches applied from this device; the newest 200 across all repositories; the undo commit id is not recorded.
+  - Remaining: macOS test suite and iOS build (the screen has not been compiled), then check on a device.

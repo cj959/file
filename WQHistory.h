@@ -8,7 +8,8 @@
 #import <Foundation/Foundation.h>
 #import "WQMerge.h"
 
-// Keys: repo, branch, commit, name, date (seconds since 1970), files, undone.
+// Keys: repo, branch, commit, base, name, date (seconds since 1970), files, build,
+// undone, undoneDate.
 static inline NSArray *WQHistoryAdd(NSArray *history, NSDictionary *entry)
 {
     NSMutableArray *all = [NSMutableArray arrayWithObject:entry];
@@ -35,6 +36,30 @@ static inline NSArray *WQHistorySet(NSArray *history, NSString *commit, NSString
         [all addObject:next];
     }
     return all;
+}
+
+// One line per workflow run of a commit (its newest run), from GitHub's list of
+// runs. nil when the answer has none, so an earlier record is kept.
+static inline NSString *WQHistoryBuild(id answer, NSString *commit)
+{
+    id runs = [answer isKindOfClass:[NSDictionary class]] ? [answer objectForKey:@"workflow_runs"] : nil;
+    if (![runs isKindOfClass:[NSArray class]]) return nil;
+    NSMutableDictionary *latest = [NSMutableDictionary dictionary];
+    for (NSDictionary *run in runs) {
+        id name = [run objectForKey:@"name"];
+        if (!name || ![[run objectForKey:@"head_sha"] isEqual:commit]) continue;
+        NSDictionary *seen = [latest objectForKey:name];
+        if (!seen || [[run objectForKey:@"id"] longLongValue] > [[seen objectForKey:@"id"] longLongValue])
+            [latest setObject:run forKey:name];
+    }
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSString *name in [[latest allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *run = [latest objectForKey:name];
+        id result = [run objectForKey:@"conclusion"];
+        if (![result isKindOfClass:[NSString class]]) result = [run objectForKey:@"status"];
+        [lines addObject:[NSString stringWithFormat:@"%@: %@", name, result]];
+    }
+    return lines.count ? [lines componentsJoinedByString:@", "] : nil;
 }
 
 // Undoing a commit. The arguments are path -> tree entry before it, after it and
