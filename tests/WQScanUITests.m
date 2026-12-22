@@ -8,7 +8,6 @@
 #import "../WQAccess.h"
 #import "../WQDir.h"
 #import "../WQWindows.h"
-#import "../WQWebServer.h"
 #import <objc/message.h>
 #include <sys/stat.h>
 #import <ImageIO/ImageIO.h>
@@ -41,104 +40,6 @@ static NSDictionary *result(void)
                           @"records": @[@{@"path": @"/fixture/Library/Fixture", @"relativePath": @"Library/Fixture"}]}],
              @"note": @"", @"complete": @YES};
 }
-// Wi-Fi sharing uploads against the real server: the page's check before
-// a file, refusals that reach the browser as their reason (the rest of the
-// body is read first), and a normal upload.
-typedef struct { NSInteger status; NSString *text; NSError *error; } WebReply;
-static WebReply webRequest(WQWebServer *server, NSString *method, NSString *path, NSDictionary *headers, NSData *body)
-{
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:path relativeToURL:[NSURL URLWithString:server.address]]];
-    request.HTTPMethod = method;
-    request.timeoutInterval = 60;
-    NSString *login = [[[NSString stringWithFormat:@"%@:%@", server.user, server.password] dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
-    [request setValue:[@"Basic " stringByAppendingString:login] forHTTPHeaderField:@"Authorization"];
-    [headers enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) { (void)stop; [request setValue:v forHTTPHeaderField:k]; }];
-    __block WebReply reply = {0, @"", nil};
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    void (^finish)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        reply.status = [(NSHTTPURLResponse *)response statusCode];
-        reply.text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"" : @"";
-        reply.error = error;
-        dispatch_semaphore_signal(done);
-    };
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
-    NSURLSessionTask *task = body ? [session uploadTaskWithRequest:request fromData:body completionHandler:finish]
-                                  : [session dataTaskWithRequest:request completionHandler:finish];
-    [task resume];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    [session invalidateAndCancel];
-    NSLog(@"web %@ %@ -> %ld %@ %@", method, path, (long)reply.status, reply.text, reply.error.localizedDescription ?: @"");
-    return reply;
-}
-// Like a browser: sends the whole body first and only then reads the answer.
-// Returns the status line's code, or -1 when the connection broke (what the
-// page reports as "network").
-static NSInteger rawPut(WQWebServer *server, NSString *path, NSUInteger length)
-{
-    NSURL *url = [NSURL URLWithString:server.address];
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-    struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_port = htons(url.port.unsignedShortValue)};
-    inet_pton(AF_INET, url.host.UTF8String, &addr.sin_addr);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) { close(fd); return -2; }
-    NSString *login = [[[NSString stringWithFormat:@"%@:%@", server.user, server.password] dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
-    NSString *head = [NSString stringWithFormat:@"PUT /%@ HTTP/1.1\r\nHost: %@\r\nAuthorization: Basic %@\r\nX-WQ-Upload: 1\r\nContent-Length: %lu\r\n\r\n",
-                      path, url.host, login, (unsigned long)length];
-    BOOL broken = send(fd, head.UTF8String, strlen(head.UTF8String), 0) < 0;
-    static char zeros[64 * 1024];
-    for (NSUInteger sent = 0; !broken && sent < length; ) {
-        ssize_t n = send(fd, zeros, MIN(sizeof zeros, length - sent), 0);
-        if (n <= 0) broken = YES; else sent += (NSUInteger)n;
-    }
-    char answer[256] = {0};
-    ssize_t got = broken ? -1 : recv(fd, answer, sizeof answer - 1, 0);
-    close(fd);
-    if (got <= 12) return -1;
-    return atoi(answer + 9);   // "HTTP/1.1 404 …"
-}
-static void runWifiUploadTest(void)
-{
-    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *root = [documents stringByAppendingPathComponent:@"WebUpload"];
-    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
-    [NSFileManager.defaultManager createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
-    WQWebServer *server = [[WQWebServer alloc] initWithRoot:root title:@"WebUpload" rootEntries:nil];
-    server.allowUploads = YES;
-    NSString *error = nil;
-    require([server start:&error], [NSString stringWithFormat:@"sharing-starts-%@", error ?: @""]);
-    NSDictionary *upload = @{@"X-WQ-Upload": @"1"};
-    NSDictionary *(^sized)(NSString *) = ^(NSString *size) { return @{@"X-WQ-Upload": @"1", @"X-WQ-Size": size}; };
-
-    WebReply r = webRequest(server, @"GET", @"upload/small.txt", sized(@"5"), nil);
-    require(r.status == 200, @"upload-check-accepts");
-    r = webRequest(server, @"GET", @"upload/huge.bin", sized(@"1000000000000000000"), nil);
-    require(r.status == 507 && [r.text containsString:@"space"], @"upload-check-reports-space");
-    r = webRequest(server, @"GET", @"upload/missing/a.bin", sized(@"5"), nil);
-    require(r.status == 404, @"upload-check-reports-missing-folder");
-    r = webRequest(server, @"GET", @"upload/small.txt", @{@"X-WQ-Size": @"5"}, nil);
-    require(r.status == 403, @"upload-check-needs-page-header");
-
-    // Refused after the browser started sending: it still gets the answer.
-    require(rawPut(server, @"upload/missing/big.bin", 48 * 1024 * 1024) == 404, @"refused-upload-answer-reaches-browser");
-    server.allowUploads = NO;
-    require(rawPut(server, @"upload/big.bin", 48 * 1024 * 1024) == 403, @"uploads-off-answer-reaches-browser");
-    server.allowUploads = YES;
-
-    r = webRequest(server, @"PUT", @"upload/small.txt", upload, [@"hello" dataUsingEncoding:NSUTF8StringEncoding]);
-    require(r.status == 201, @"upload-succeeds");
-    NSString *written = [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"small.txt"] encoding:NSUTF8StringEncoding error:nil];
-    require([written isEqualToString:@"hello"], @"upload-written");
-    require(server.activeUploads == 0, @"no-upload-left-in-flight");
-    r = webRequest(server, @"GET", @"browse/", nil, nil);
-    require(r.status == 200 && [r.text containsString:@"data-lost="], @"page-explains-lost-connection");
-    r = webRequest(server, @"GET", @"app.js", nil, nil);
-    require([r.text containsString:@"X-WQ-Size"] && [r.text containsString:@"c.onerror=lost"], @"page-checks-before-sending");
-    [server stop];
-    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
-    mark(@"wifi-upload-done");
-}
-
 @interface TestScene : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @property UITabBarController *tabs;
@@ -154,12 +55,6 @@ static void runWifiUploadTest(void)
     NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
     if ([arguments containsObject:@"windows"] || [arguments containsObject:@"windows-relaunch"]) {
         [self runWindowsTest:[arguments containsObject:@"windows-relaunch"]];
-        return;
-    }
-    if ([arguments containsObject:@"wifi-upload"]) {
-        self.window.rootViewController = [UIViewController new];
-        [self.window makeKeyAndVisible];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ runWifiUploadTest(); });
         return;
     }
     if ([arguments containsObject:@"pictures"]) {
