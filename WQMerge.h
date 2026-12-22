@@ -6,9 +6,9 @@
 //
 #import <Foundation/Foundation.h>
 
-// nil when build.yml passed for exactly this commit and every other run of it
+// nil when the build workflow (a file name in .github/workflows) passed for exactly this commit and every other run of it
 // passed or was skipped. Otherwise why not. `answer` is GitHub's list of runs.
-static inline NSString *WQMergeBlocked(id answer, NSString *sha)
+static inline NSString *WQMergeBlocked(id answer, NSString *sha, NSString *workflow)
 {
     id runs = [answer isKindOfClass:[NSDictionary class]] ? [answer objectForKey:@"workflow_runs"] : nil;
     if (![runs isKindOfClass:[NSArray class]]) return @"The build results could not be read.";
@@ -33,9 +33,9 @@ static inline NSString *WQMergeBlocked(id answer, NSString *sha)
         if (!passed && ![result isEqual:@"skipped"]) return @"A build or check did not pass.";
         // GitHub may add "@ref" to a workflow's path.
         NSString *file = [[path componentsSeparatedByString:@"@"] objectAtIndex:0];
-        if (passed && [file isEqualToString:@".github/workflows/build.yml"]) built = YES;
+        if (passed && [file isEqualToString:[@".github/workflows/" stringByAppendingString:workflow]]) built = YES;
     }
-    return built ? nil : @"build.yml has not passed for this commit.";
+    return built ? nil : [NSString stringWithFormat:@"%@ has not passed for this commit.", workflow];
 }
 
 static inline BOOL WQBranchSame(NSDictionary *a, NSDictionary *b)

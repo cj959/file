@@ -26,7 +26,7 @@ static NSDictionary *Run(int i, NSString *path, NSString *sha, NSString *status,
 static NSString *Blocked(NSArray *runs)
 {
     return WQMergeBlocked([NSDictionary dictionaryWithObjectsAndKeys:runs, @"workflow_runs",
-        [NSNumber numberWithUnsignedInteger:runs.count], @"total_count", nil], @"abc");
+        [NSNumber numberWithUnsignedInteger:runs.count], @"total_count", nil], @"abc", @"build.yml");
 }
 
 static void TestMerge(void)
@@ -43,9 +43,10 @@ static void TestMerge(void)
     assert(Blocked([NSArray arrayWithObject:Run(1, build, @"abc", @"in_progress", [NSNull null])]));
     assert(Blocked([NSArray arrayWithObjects:good, Run(3, scan, @"abc", @"completed", @"failure"), nil]));
     assert(Blocked([NSArray arrayWithObjects:good, Run(3, build, @"abc", @"completed", @"cancelled"), nil]));
-    assert(WQMergeBlocked(nil, @"abc"));
+    assert(WQMergeBlocked(nil, @"abc", @"build.yml"));
+    assert(WQMergeBlocked([NSDictionary dictionaryWithObject:[NSArray arrayWithObject:good] forKey:@"workflow_runs"], @"abc", @"ci.yml"));
     assert(WQMergeBlocked([NSDictionary dictionaryWithObjectsAndKeys:[NSArray arrayWithObject:good], @"workflow_runs",
-        [NSNumber numberWithInt:101], @"total_count", nil], @"abc"));
+        [NSNumber numberWithInt:101], @"total_count", nil], @"abc", @"build.yml"));
 }
 
 static NSDictionary *Blob(NSString *sha)
@@ -89,6 +90,17 @@ int main(void)
                                                            forKey:@"workflow_runs"];
         assert([WQHistoryBuild(answer, @"s") isEqual:@"Build: in_progress"]);
         assert(!WQHistoryBuild(answer, @"other") && !WQHistoryBuild(nil, @"s"));
+        NSArray *parent = [NSArray arrayWithObject:[NSDictionary dictionaryWithObject:@"p" forKey:@"sha"]];
+        NSDictionary *date = [NSDictionary dictionaryWithObject:@"2026-12-22T10:00:00Z" forKey:@"date"];
+        NSArray *commits = [NSArray arrayWithObjects:
+            [NSDictionary dictionaryWithObjectsAndKeys:@"u", @"sha", parent, @"parents", [NSDictionary dictionaryWithObjectsAndKeys:
+                @"Undo x\n\nThis reverts commit a.", @"message", date, @"committer", nil], @"commit", nil],
+            [NSDictionary dictionaryWithObjectsAndKeys:@"a", @"sha", parent, @"parents", [NSDictionary dictionaryWithObjectsAndKeys:
+                @"Apply x.patch", @"message", date, @"committer", nil], @"commit", nil], nil];
+        NSArray *found = WQHistoryFound(commits, @"o/r", @"main");
+        assert(found.count == 1 && [[[found objectAtIndex:0] objectForKey:@"name"] isEqual:@"x.patch"]);
+        assert([[[found objectAtIndex:0] objectForKey:@"undone"] boolValue]);
+        assert(WQHistoryMerge(found, found).count == 1 && WQHistoryMerge(nil, found).count == 1);
         NSString *clean = WQReportRedact(secrets);
         assert(!Has(clean, @"ghp_") && !Has(clean, @"dXNl") && !Has(clean, @"hunter2") && !Has(clean, @"pa55") && !Has(clean, @"MIIE"));
         assert(Has(WQReportRedact(@"a.m:3: error: expected ';'"), @"a.m:3: error: expected ';'"));

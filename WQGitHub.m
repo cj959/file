@@ -628,8 +628,20 @@ static void WQPatchHistorySave(NSArray *history)
     [NSUserDefaults.standardUserDefaults setObject:history forKey:@"WQPatchHistory"];
 }
 
+// The workflow that builds and tests a repository: build.yml unless one was chosen.
+static NSString *WQBuildFile(NSString *repo)
+{
+    return [NSUserDefaults.standardUserDefaults dictionaryForKey:@"WQBuildWorkflow"][repo] ?: @"build.yml";
+}
+
+static NSString *WQBuildDispatch(NSString *repo)
+{
+    return [NSString stringWithFormat:@"/repos/%@/actions/workflows/%@/dispatches", repo, WQGHEscape(WQBuildFile(repo))];
+}
+
+static void WQBuildPick(UIViewController *from, NSString *repo);
 static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit);
-static void WQPatchList(UIViewController *from, NSString *repo);
+static void WQPatchList(UIViewController *from, NSString *repo, NSString *branch);
 
 // The tree changes of an undo plan.
 static NSArray *WQUndoEntries(NSDictionary *plan)
@@ -739,7 +751,7 @@ static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch
                             [flows addObject:WQGHRow(flow[@"name"], flow[@"path"], ^(UIViewController *page) {
                                 WQGHSend(@"POST", [NSString stringWithFormat:@"%@/workflows/%@/dispatches", api, flow[@"id"]],
                                     @{@"ref": branch}, NO, ^(id __unused r, NSString *failed) {
-                                    if (!failed && [flow[@"path"] hasSuffix:@"build.yml"]) WQBuildOffer(page, repo, nil);
+                                    if (!failed && [[flow[@"path"] lastPathComponent] isEqualToString:WQBuildFile(repo)]) WQBuildOffer(page, repo, nil);
                                     else WQGHTell(page, failed ?: @"Started.");
                                 });
                             })];
@@ -747,6 +759,8 @@ static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch
                     });
                 });
             })];
+            [rows addObject:WQGHRow(@"Build Workflow", [WQBuildFile(repo) stringByAppendingString:@" · must pass before a merge"],
+                ^(UIViewController *list) { WQBuildPick(list, repo); })];
             for (NSDictionary *run in json[@"workflow_runs"]) {
                 NSString *one = [NSString stringWithFormat:@"%@/runs/%@", api, run[@"id"]];
                 NSString *state = [run[@"conclusion"] isKindOfClass:NSString.class] ? run[@"conclusion"] : WQGHText(run[@"status"]);
@@ -1577,7 +1591,7 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
                 @"application/vnd.github+json", [weakSelf.repo.lastPathComponent stringByAppendingString:@".zip"]);
         }),
         item(@"Pull Requests", @"arrow.triangle.pull", ^{ WQGHShowPulls(weakSelf, weakSelf.repo, weakSelf.branch); }),
-        item(@"Patch History", @"list.bullet.rectangle", ^{ WQPatchList(weakSelf, weakSelf.repo); }),
+        item(@"Patch History", @"list.bullet.rectangle", ^{ WQPatchList(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"Undo Last Patch", @"arrow.uturn.backward", ^{ WQPatchUndo(weakSelf, weakSelf.repo, nil); }),
         item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
@@ -2059,8 +2073,8 @@ static void WQBuildResult(UIViewController *from, NSString *repo, NSString *bran
                 if (failed) [rows addObject:WQGHRow([NSString stringWithFormat:@"Errors: %@", run[@"name"]], @"See them and copy for Claude",
                     ^(UIViewController *__unused list) { WQBuildShowErrors(repo, run[@"id"], 0); })];
             }
-            [rows addObject:WQGHRow(@"Start build.yml", [@"On " stringByAppendingString:branch], ^(UIViewController *list) {
-                WQGHSend(@"POST", [api stringByAppendingString:@"/actions/workflows/build.yml/dispatches"], @{@"ref": branch}, YES,
+            [rows addObject:WQGHRow([@"Start " stringByAppendingString:WQBuildFile(repo)], [@"On " stringByAppendingString:branch], ^(UIViewController *list) {
+                WQGHSend(@"POST", WQBuildDispatch(repo), @{@"ref": branch}, YES,
                     ^(id __unused r, NSString *e) { if (e) WQGHTell(list, e); else WQBuildOffer(list, repo, nil); });
             })];
             done(rows, error);
@@ -2496,7 +2510,7 @@ static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, NSUInt
         }
         NSArray *runs = [json isKindOfClass:NSDictionary.class] ? json[@"workflow_runs"] : nil;
         // The app build is what matters; without one, take any run.
-        NSArray *wanted = [runs filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"path ENDSWITH %@", @"build.yml"]];
+        NSArray *wanted = [runs filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"path ENDSWITH %@", [@"/" stringByAppendingString:WQBuildFile(repo)]]];
         if (!wanted.count) wanted = runs;
         NSDictionary *latest = nil;
         // By hand: give GitHub two polls to list the new run.
@@ -2561,9 +2575,13 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
             WQReportRejected(ready[@"repo"], fresh ?: ready[@"branch"], ready[@"parent"], name, error, nil));
         else {
             state[@"sha"] = sha;
-            WQPatchHistorySave(WQHistoryAdd(WQPatchHistory(), @{@"repo": ready[@"repo"], @"branch": fresh ?: ready[@"branch"],
+            NSMutableDictionary *record = [@{@"repo": ready[@"repo"], @"branch": fresh ?: ready[@"branch"],
                 @"commit": sha, @"base": ready[@"parent"], @"name": name, @"date": @(NSDate.date.timeIntervalSince1970),
-                @"files": [ready[@"changes"] valueForKey:@"path"]}));
+                @"files": [ready[@"changes"] valueForKey:@"path"]} mutableCopy];
+            if (fresh) record[@"into"] = ready[@"branch"];
+            for (NSDictionary *change in ready[@"changes"])
+                if ([[change[@"path"] lowercaseString] hasPrefix:@".github/"]) record[@"workflows"] = @YES;
+            WQPatchHistorySave(WQHistoryAdd(WQPatchHistory(), record));
             state[@"branch"] = fresh ?: ready[@"branch"];
             if (fresh) {
                 state[@"base"] = ready[@"branch"];
@@ -2574,8 +2592,8 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
         [(WQGitHubList *)list load];
         if (error) return;
         if (!fresh) { WQBuildOffer(list, ready[@"repo"], sha); return; }
-        // build.yml only starts by itself on main, so a new branch needs asking.
-        WQGHSend(@"POST", [NSString stringWithFormat:@"/repos/%@/actions/workflows/build.yml/dispatches", ready[@"repo"]],
+        // The build may only start by itself on main, so a new branch needs asking.
+        WQGHSend(@"POST", WQBuildDispatch(ready[@"repo"]),
             @{@"ref": fresh}, YES, ^(id __unused r, NSString *failed) {
             if (failed) WQGHTell(list, [@"Committed, but the build did not start, so merge is not offered. " stringByAppendingString:failed]);
             else WQBuildOffer(list, ready[@"repo"], sha);
@@ -2586,7 +2604,7 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
 static void WQApplyChecks(NSString *repo, NSString *sha, void (^done)(NSString *blocked))
 {
     WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/actions/runs?head_sha=%@&per_page=100", repo, sha], nil, NO,
-        ^(id json, NSString *error) { done(error ?: WQMergeBlocked(json, sha)); });
+        ^(id json, NSString *error) { done(error ?: WQMergeBlocked(json, sha, WQBuildFile(repo))); });
 }
 
 // Moves the base branch to exactly the commit that was built. GitHub refuses
@@ -2613,7 +2631,8 @@ static void WQApplyMerge(UIViewController *list, NSString *repo, NSMutableDictio
                     @"Not merged. %@ may have new commits or be protected. %@", base, error]);
                 else {
                     state[@"merged"] = @YES;
-                    WQPatchHistorySave(WQHistorySet(WQPatchHistory(), sha, @"branch", base));
+                    WQPatchHistorySave(WQHistorySet(WQHistorySet(WQPatchHistory(), sha, @"branch", base),
+                        sha, @"merged", @YES));
                     void (^then)(void) = state[@"then"];
                     if (then) then();
                 }
@@ -2621,6 +2640,35 @@ static void WQApplyMerge(UIViewController *list, NSString *repo, NSMutableDictio
             });
         });
     })]);
+}
+
+static void WQBuildPick(UIViewController *from, NSString *repo)
+{
+    WQGHPush(from, @"Build Workflow", ^(WQGHRows done) {
+        WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/actions/workflows?per_page=100", repo], nil, NO,
+            ^(id all, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            for (NSDictionary *flow in [all isKindOfClass:NSDictionary.class] ? all[@"workflows"] : @[]) {
+                if (![flow[@"path"] hasPrefix:@".github/workflows/"]) continue;
+                NSString *file = [flow[@"path"] lastPathComponent];
+                NSString *detail = [file isEqualToString:WQBuildFile(repo)] ? [file stringByAppendingString:@" · chosen"] : file;
+                [rows addObject:WQGHRow(flow[@"name"], detail, ^(UIViewController *list) {
+                    NSDictionary *old = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"WQBuildWorkflow"];
+                    NSMutableDictionary *chosen = [NSMutableDictionary dictionaryWithDictionary:old ?: @{}];
+                    chosen[repo] = file;
+                    [NSUserDefaults.standardUserDefaults setObject:chosen forKey:@"WQBuildWorkflow"];
+                    [list.navigationController popViewControllerAnimated:YES];
+                })];
+            }
+            done(rows, error ?: rows.count ? @"Pick the one that builds and tests. A merge is offered when it passes."
+                : @"This repository has no workflows, so no merge is offered after a check.");
+        });
+    });
+}
+
+static void WQBuildBlocked(UIViewController *list, NSString *repo, NSString *blocked)
+{
+    WQGHChoose(list, blocked, @[WQGHChoice(@"Choose Build Workflow", ^{ WQBuildPick(list, repo); })]);
 }
 
 static void WQApplyReview(UIViewController *from, NSString *repo, NSString *branch, NSString *name, WQApplyMake make)
@@ -2645,7 +2693,7 @@ static void WQApplyReview(UIViewController *from, NSString *repo, NSString *bran
             WQApplyChecks(repo, sha, ^(NSString *blocked) {
                 done([rows arrayByAddingObject:blocked
                     ? WQGHRow(@"Cannot Merge Yet", [blocked stringByAppendingString:@" Pull to refresh."], ^(UIViewController *list) {
-                        WQGHTell(list, blocked);
+                        WQBuildBlocked(list, repo, blocked);
                     })
                     : WQGHRow([@"Merge into " stringByAppendingString:base], @"The build passed", ^(UIViewController *list) {
                         WQApplyMerge(list, repo, state);
@@ -2818,7 +2866,7 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
             WQApplyChecks(repo, tip, ^(NSString *blocked) {
                 if (blocked) {
                     finish(WQGHRow(@"Cannot Merge Yet", [blocked stringByAppendingString:@" Pull to refresh."],
-                        ^(UIViewController *list) { WQGHTell(list, blocked); }));
+                        ^(UIViewController *list) { WQBuildBlocked(list, repo, blocked); }));
                     return;
                 }
                 finish(WQGHRow([@"Merge into " stringByAppendingString:target], @"The build passed", ^(UIViewController *list) {
@@ -2848,9 +2896,7 @@ static void WQPatchDetail(UIViewController *from, NSString *repo, NSString *sha)
             ^(id json, NSString *error) {
             NSString *build = WQHistoryBuild(json, sha);
             if (build) WQPatchHistorySave(WQHistorySet(WQPatchHistory(), sha, @"build", build));
-            NSDictionary *entry = nil;
-            for (NSDictionary *one in WQPatchHistory())
-                if (!entry && [one[@"commit"] isEqual:sha]) entry = one;
+            NSDictionary *entry = WQHistoryFindCommit(WQPatchHistory(), sha);
             if (!entry) { done(@[], @"This patch is no longer recorded."); return; }
             void (^nothing)(UIViewController *) = ^(UIViewController *__unused list) {};
             NSString *state = [entry[@"undone"] boolValue]
@@ -2866,26 +2912,77 @@ static void WQPatchDetail(UIViewController *from, NSString *repo, NSString *sha)
                 [rows addObject:WQGHRow(@"Undo This Patch", @"See what changes back first", ^(UIViewController *list) {
                     WQPatchUndo(list, repo, sha);
                 })];
-            for (NSString *path in entry[@"files"])
-                [rows addObject:WQGHRow(path, @"Affected file", nothing)];
-            done(rows, error ? [@"Build result not refreshed: " stringByAppendingString:error] : nil);
+            NSString *note = error ? [@"Build result not refreshed: " stringByAppendingString:error] : nil;
+            void (^files)(void) = ^{
+                NSDictionary *latest = WQHistoryFindCommit(WQPatchHistory(), sha);
+                for (NSString *path in latest[@"files"])
+                    [rows addObject:WQGHRow(path, @"Affected file", nothing)];
+                done(rows, note);
+            };
+            void (^checks)(void) = ^{
+                NSString *into = entry[@"into"];
+                if (!into || [entry[@"merged"] boolValue] || [entry[@"undone"] boolValue]) { files(); return; }
+                WQApplyChecks(repo, sha, ^(NSString *blocked) {
+                    [rows addObject:blocked
+                        ? WQGHRow(@"Cannot Merge Yet", blocked, ^(UIViewController *list) { WQBuildBlocked(list, repo, blocked); })
+                        : WQGHRow([@"Merge into " stringByAppendingString:into], @"The build passed", ^(UIViewController *list) {
+                            NSMutableDictionary *merge = [@{@"sha": sha, @"branch": entry[@"branch"], @"base": into} mutableCopy];
+                            if (entry[@"workflows"]) merge[@"workflows"] = @YES;
+                            WQApplyMerge(list, repo, merge);
+                        })];
+                    files();
+                });
+            };
+            if (entry[@"files"]) { checks(); return; }
+            // A patch found on GitHub: its files are asked for once.
+            WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/commits/%@", repo, sha], nil, NO,
+                ^(id commit, NSString *missing) {
+                if (!missing) WQPatchHistorySave(WQHistorySet(WQPatchHistory(), sha, @"files",
+                    [commit[@"files"] valueForKey:@"filename"] ?: @[]));
+                checks();
+            });
         });
     });
 }
 
-static void WQPatchList(UIViewController *from, NSString *repo)
+// Records patches applied before this device kept a history, or from another one.
+static void WQPatchFind(UIViewController *list, NSString *repo, NSString *branch)
+{
+    WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/commits?sha=%@&per_page=100", repo,
+        [branch stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.alphanumericCharacterSet]], nil, NO,
+        ^(id json, NSString *error) {
+        if (error) { WQGHTell(list, error); return; }
+        NSISO8601DateFormatter *reader = [NSISO8601DateFormatter new];
+        NSMutableArray *found = [NSMutableArray array];
+        for (NSDictionary *one in WQHistoryFound(json, repo, branch)) {
+            NSMutableDictionary *entry = [one mutableCopy];
+            entry[@"date"] = @([reader dateFromString:one[@"when"]].timeIntervalSince1970);
+            [found addObject:entry];
+        }
+        NSUInteger before = WQPatchHistory().count;
+        WQPatchHistorySave(WQHistoryMerge(WQPatchHistory(), found));
+        [(WQGitHubList *)list load];
+        if (WQPatchHistory().count == before)
+            WQGHTell(list, [@"No other patches in the last 100 commits of " stringByAppendingString:branch]);
+    });
+}
+
+static void WQPatchList(UIViewController *from, NSString *repo, NSString *branch)
 {
     WQGHPush(from, @"Patch History", ^(WQGHRows done) {
-        NSMutableArray *rows = [NSMutableArray array];
+        NSMutableArray *rows = [NSMutableArray arrayWithObject:WQGHRow(@"Find Earlier Patches",
+            [@"Search the last 100 commits of " stringByAppendingString:branch],
+            ^(UIViewController *list) { WQPatchFind(list, repo, branch); })];
         for (NSDictionary *entry in WQPatchHistory()) {
             if (![entry[@"repo"] isEqual:repo]) continue;
             NSString *sha = entry[@"commit"];
-            NSString *detail = [NSString stringWithFormat:@"%@ · %@ on %@ · %lu file(s)%@\n%@", WQPatchWhen(entry[@"date"]),
-                [sha substringToIndex:7], entry[@"branch"], (unsigned long)[entry[@"files"] count],
+            NSString *detail = [NSString stringWithFormat:@"%@ · %@ on %@%@%@\n%@", WQPatchWhen(entry[@"date"]),
+                [sha substringToIndex:7], entry[@"branch"], entry[@"files"]
+                    ? [NSString stringWithFormat:@" · %lu file(s)", (unsigned long)[entry[@"files"] count]] : @"",
                 [entry[@"undone"] boolValue] ? @" · Undone" : @"", entry[@"build"] ?: @"Build: not checked yet"];
             [rows addObject:WQGHRow(entry[@"name"], detail, ^(UIViewController *list) { WQPatchDetail(list, repo, sha); })];
         }
-        done(rows, rows.count ? nil : @"No patches have been applied from this device yet.");
+        done(rows, rows.count > 1 ? nil : @"No patches recorded yet.");
     });
 }
 
@@ -2896,7 +2993,7 @@ static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit
     __block BOOL undone = NO;
     WQGHPush(from, @"Undo Patch", ^(WQGHRows done) {
         if (undone || !entry) {
-            done(@[], undone ? @"Undone with a new commit." : @"No patch applied from this device is left to undo.");
+            done(@[], undone ? @"Undone with a new commit." : @"No recorded patch is left to undo. Patch History can find earlier ones.");
             return;
         }
         NSString *git = [NSString stringWithFormat:@"/repos/%@/git", repo];
