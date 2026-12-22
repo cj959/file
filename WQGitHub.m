@@ -10,6 +10,7 @@
 #import "WQReport.h"
 #import "WQDiff.h"
 #import "WQMerge.h"
+#import "WQHistory.h"
 #import "WQArchive.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -616,6 +617,30 @@ static void WQGHRestore(UIViewController *from, NSString *repo, NSString *branch
 
 // One new commit that takes back what commit sha changed. History is kept.
 // Refused if a file it changed has been changed again since.
+static NSArray *WQPatchHistory(void)
+{
+    return [NSUserDefaults.standardUserDefaults arrayForKey:@"WQPatchHistory"] ?: @[];
+}
+
+static void WQPatchHistorySave(NSArray *history)
+{
+    [NSUserDefaults.standardUserDefaults setObject:history forKey:@"WQPatchHistory"];
+}
+
+static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit);
+
+// The tree changes of an undo plan.
+static NSArray *WQUndoEntries(NSDictionary *plan)
+{
+    NSMutableArray *entries = [NSMutableArray array];
+    for (NSDictionary *change in plan[@"changes"]) {
+        NSString *path = change[@"path"];
+        BOOL gone = change[@"sha"] == NSNull.null;
+        [entries addObject:WQGHEntry(path, gone ? plan[@"existing"][path] : change, change[@"sha"])];
+    }
+    return entries;
+}
+
 static void WQGHUndo(UIViewController *list, NSString *repo, NSString *branch, NSString *message, NSString *sha,
                      NSString *tree, NSString *parent)
 {
@@ -636,25 +661,16 @@ static void WQGHUndo(UIViewController *list, NSString *repo, NSString *branch, N
             if (e2) { WQGHTell(list, e2); return; }
             files(tree, ^(NSDictionary *made, NSString *e3) {
                 if (e3) { WQGHTell(list, e3); return; }
-                BOOL (^same)(NSDictionary *, NSDictionary *) = ^BOOL(NSDictionary *a, NSDictionary *b) {
-                    return (!a && !b) || (a && b && [a[@"sha"] isEqual:b[@"sha"]] && [a[@"mode"] isEqual:b[@"mode"]]);
-                };
                 NSString *title = [@"Revert " stringByAppendingString:[message componentsSeparatedByString:@"\n"].firstObject];
                 NSString *full = [NSString stringWithFormat:@"%@\n\nThis reverts commit %@.", title, sha];
                 WQGHRun(list, repo, branch, full, ^NSArray *(NSDictionary *now, NSString **problem) {
-                    NSMutableSet *paths = [NSMutableSet setWithArray:old.allKeys];
-                    [paths addObjectsFromArray:made.allKeys];
-                    NSMutableArray *changes = [NSMutableArray array];
-                    for (NSString *path in paths) {
-                        if (same(old[path], made[path]) || same(now[path], old[path])) continue;
-                        if (!same(now[path], made[path])) {
-                            *problem = [NSString stringWithFormat:@"%@ was changed again after this commit. Nothing was undone.", path];
-                            return nil;
-                        }
-                        [changes addObject:old[path] ? WQGHEntry(path, old[path], old[path][@"sha"])
-                                                     : WQGHEntry(path, now[path], NSNull.null)];
+                    NSDictionary *plan = WQUndoPlan(old, made, now);
+                    if ([plan[@"blocked"] count]) {
+                        *problem = [NSString stringWithFormat:@"%@ was changed again after this commit. Nothing was undone.",
+                            [plan[@"blocked"] firstObject]];
+                        return nil;
                     }
-                    return changes;
+                    return WQUndoEntries(plan);
                 }, ^{
                     [(WQGitHubList *)list load];
                 });
@@ -1559,6 +1575,7 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
                 @"application/vnd.github+json", [weakSelf.repo.lastPathComponent stringByAppendingString:@".zip"]);
         }),
         item(@"Pull Requests", @"arrow.triangle.pull", ^{ WQGHShowPulls(weakSelf, weakSelf.repo, weakSelf.branch); }),
+        item(@"Undo Last Patch", @"arrow.uturn.backward", ^{ WQPatchUndo(weakSelf, weakSelf.repo, nil); }),
         item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
         item(@"Actions", @"play.circle", ^{ WQGHActions(weakSelf, weakSelf.repo, weakSelf.branch); }),
         item(@"Releases", @"tag", ^{ WQGHReleases(weakSelf, weakSelf.repo, weakSelf.branch); })];
@@ -2541,6 +2558,9 @@ static void WQApplyRun(UIViewController *list, NSDictionary *ready, NSString *na
             WQReportRejected(ready[@"repo"], fresh ?: ready[@"branch"], ready[@"parent"], name, error, nil));
         else {
             state[@"sha"] = sha;
+            WQPatchHistorySave(WQHistoryAdd(WQPatchHistory(), @{@"repo": ready[@"repo"], @"branch": fresh ?: ready[@"branch"],
+                @"commit": sha, @"name": name, @"date": @(NSDate.date.timeIntervalSince1970),
+                @"files": [ready[@"changes"] valueForKey:@"path"]}));
             state[@"branch"] = fresh ?: ready[@"branch"];
             if (fresh) {
                 state[@"base"] = ready[@"branch"];
@@ -2590,6 +2610,7 @@ static void WQApplyMerge(UIViewController *list, NSString *repo, NSMutableDictio
                     @"Not merged. %@ may have new commits or be protected. %@", base, error]);
                 else {
                     state[@"merged"] = @YES;
+                    WQPatchHistorySave(WQHistorySet(WQPatchHistory(), sha, @"branch", base));
                     void (^then)(void) = state[@"then"];
                     if (then) then();
                 }
@@ -2608,6 +2629,8 @@ static void WQApplyReview(UIViewController *from, NSString *repo, NSString *bran
             NSArray *rows = @[WQGHRow(@"Committed", [NSString stringWithFormat:@"%@@%@", repo, target], ^(UIViewController *__unused list) {}),
                 WQGHRow(@"Build Result", @"Check it, start it or share the log", ^(UIViewController *list) {
                     WQBuildResult(list, repo, target, sha);
+                }), WQGHRow(@"Undo This Patch", @"See what changes back first", ^(UIViewController *list) {
+                    WQPatchUndo(list, repo, sha);
                 })];
             NSString *base = state[@"base"];
             if (!base) { done(rows, nil); return; }
@@ -2802,6 +2825,89 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
                     merge[@"then"] = ^{ state[@"merged"] = @YES; };
                     WQApplyMerge(list, repo, merge);
                 }));
+            });
+        });
+    });
+}
+
+// Undoes a recorded patch with one new commit, after showing what changes back.
+static void WQPatchUndo(UIViewController *from, NSString *repo, NSString *commit)
+{
+    NSDictionary *entry = WQHistoryFind(WQPatchHistory(), repo, commit);
+    __block BOOL undone = NO;
+    WQGHPush(from, @"Undo Patch", ^(WQGHRows done) {
+        if (undone || !entry) {
+            done(@[], undone ? @"Undone with a new commit." : @"No patch applied from this device is left to undo.");
+            return;
+        }
+        NSString *git = [NSString stringWithFormat:@"/repos/%@/git", repo];
+        NSString *sha = entry[@"commit"], *branch = entry[@"branch"], *name = entry[@"name"];
+        void (^failed)(NSString *) = ^(NSString *why) { done(@[], why); };
+        WQGHSend(@"GET", [NSString stringWithFormat:@"%@/ref/heads/%@", git, WQGHEscape(branch)], nil, NO,
+            ^(id ref, NSString *e1) {
+            if (e1) { failed(e1); return; }
+            NSString *head = ref[@"object"][@"sha"];
+            WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/compare/%@...%@?per_page=1", repo, sha, head], nil, NO,
+                ^(id compare, NSString *e2) {
+                if (e2) { failed(e2); return; }
+                if (![@[@"ahead", @"identical"] containsObject:compare[@"status"]]) {
+                    failed([NSString stringWithFormat:@"This patch is no longer part of %@. Nothing to undo.", branch]);
+                    return;
+                }
+                WQGHSend(@"GET", [NSString stringWithFormat:@"%@/commits/%@", git, sha], nil, NO, ^(id made, NSString *e3) {
+                    if (e3) { failed(e3); return; }
+                    if ([made[@"parents"] count] != 1) { failed(@"This commit cannot be safely undone."); return; }
+                    WQBranchTree(git, made[@"parents"][0][@"sha"], ^(NSDictionary *before, NSString *e4) {
+                        if (e4) { failed(e4); return; }
+                        WQBranchTree(git, sha, ^(NSDictionary *after, NSString *e5) {
+                            if (e5) { failed(e5); return; }
+                            WQBranchTree(git, head, ^(NSDictionary *now, NSString *e6) {
+                                if (e6) { failed(e6); return; }
+                                NSMutableDictionary *plan = [WQUndoPlan(before, after, now) mutableCopy];
+                                plan[@"git"] = git;
+                                NSArray *blocked = plan[@"blocked"], *changes = plan[@"changes"];
+                                NSString *when = [NSDateFormatter localizedStringFromDate:
+                                    [NSDate dateWithTimeIntervalSince1970:[entry[@"date"] doubleValue]]
+                                    dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
+                                NSMutableArray *rows = [NSMutableArray arrayWithObject:WQGHRow(name,
+                                    [NSString stringWithFormat:@"%@ on %@ · %@", [sha substringToIndex:7], branch, when],
+                                    ^(UIViewController *__unused list) {})];
+                                for (NSString *path in blocked)
+                                    [rows addObject:WQGHRow(path, @"Changed again since this patch",
+                                        ^(UIViewController *__unused list) {})];
+                                if (!blocked.count && changes.count)
+                                    [rows addObject:WQGHRow(@"Undo Now", [NSString stringWithFormat:
+                                        @"One new commit on %@ changes back %lu file(s)", branch, (unsigned long)changes.count],
+                                        ^(UIViewController *list) {
+                                        NSString *message = [NSString stringWithFormat:@"Undo %@\n\nThis reverts commit %@.", name, sha];
+                                        WQGHRun(list, repo, branch, message, ^NSArray *(NSDictionary *fresh, NSString **problem) {
+                                            // Checked again against the branch as it is at this moment.
+                                            NSDictionary *latest = WQUndoPlan(before, after, fresh);
+                                            if ([latest[@"blocked"] count] || ![latest[@"changes"] count]) {
+                                                *problem = @"The branch changed. Nothing was undone. Pull to refresh.";
+                                                return nil;
+                                            }
+                                            return WQUndoEntries(latest);
+                                        }, ^{
+                                            WQPatchHistorySave(WQHistorySet(WQPatchHistory(), sha, @"undone", @YES));
+                                            undone = YES;
+                                            [(WQGitHubList *)list load];
+                                        });
+                                    })];
+                                for (NSDictionary *change in changes) {
+                                    NSString *path = change[@"path"];
+                                    NSString *what = change[@"sha"] == NSNull.null ? @"Will be removed"
+                                        : plan[@"existing"][path] ? @"Will be restored" : @"Will be brought back";
+                                    [rows addObject:WQGHRow(path, what, ^(UIViewController *list) {
+                                        WQApplyShowChange(list, plan, change);
+                                    })];
+                                }
+                                done(rows, blocked.count ? @"Undo refused: it would lose later changes."
+                                    : changes.count ? nil : @"These changes are already undone.");
+                            });
+                        });
+                    });
+                });
             });
         });
     });

@@ -28,4 +28,8 @@ Check an item only after its acceptance criteria are implemented, tested and ver
   - Limits: repositories without `build.yml` are not offered this merge; very large repositories are refused; renames show as delete and add.
   - Remaining: macOS test suite and iOS build (the screen has not been compiled), then check on a device.
 - [ ] **6. One-tap undo.** Explains what is reverted, protects later changes, refuses ambiguous reversals.
+  - Done: repository menu → Undo Last Patch, and Undo This Patch after applying. Lists each file with a diff, then commits once. Refused if any file changed again, the patch left the branch, or the commit is not single-parent.
+  - Verified: undo plan and record tests in `WQReportTests` on Linux (GNUstep).
+  - Limits: only patches applied from this device after this change; a squash or rebase elsewhere removes the recorded commit.
+  - Remaining: macOS test suite and iOS build (the screen has not been compiled), then check on a device.
 - [ ] **7. Patch history.** Patches, timestamps, files, revisions, build and test results.

@@ -1,5 +1,6 @@
 #import "../WQReport.h"
 #import "../WQMerge.h"
+#import "../WQHistory.h"
 #include <assert.h>
 
 @interface FakeBoard : NSObject {
@@ -66,6 +67,20 @@ int main(void)
         assert([[both objectForKey:@"existing"] count] == 3);
         assert(Has(WQReportConflict(@"o/r", @"agent", nil, @"main", @"abc", @"Merge conflict", [NSArray arrayWithObject:@"a.m"]), @"a.m"));
         assert(Has(WQReportConflict(@"o/r", nil, nil, nil, nil, nil, nil), @"(not available)"));
+        NSDictionary *before = [NSDictionary dictionaryWithObjectsAndKeys:Blob(@"1"), @"a", nil];
+        NSDictionary *after = [NSDictionary dictionaryWithObjectsAndKeys:Blob(@"2"), @"a", Blob(@"3"), @"new", nil];
+        NSDictionary *plan = WQUndoPlan(before, after, after);
+        assert([[plan objectForKey:@"changes"] count] == 2 && ![[plan objectForKey:@"blocked"] count]);
+        plan = WQUndoPlan(before, after, [NSDictionary dictionaryWithObjectsAndKeys:Blob(@"9"), @"a", Blob(@"3"), @"new", nil]);
+        assert([[plan objectForKey:@"blocked"] isEqual:[NSArray arrayWithObject:@"a"]]);
+        plan = WQUndoPlan(before, after, before);
+        assert(![[plan objectForKey:@"changes"] count] && ![[plan objectForKey:@"blocked"] count]);
+        NSArray *history = WQHistoryAdd(nil, [NSDictionary dictionaryWithObjectsAndKeys:@"o/r", @"repo", @"1", @"commit", nil]);
+        history = WQHistoryAdd(history, [NSDictionary dictionaryWithObjectsAndKeys:@"o/r", @"repo", @"2", @"commit", nil]);
+        assert([[WQHistoryFind(history, @"o/r", nil) objectForKey:@"commit"] isEqual:@"2"]);
+        history = WQHistorySet(history, @"2", @"undone", [NSNumber numberWithBool:YES]);
+        assert([[WQHistoryFind(history, @"o/r", nil) objectForKey:@"commit"] isEqual:@"1"]);
+        assert(!WQHistoryFind(history, @"o/r", @"2") && !WQHistoryFind(history, @"other", nil));
         NSString *clean = WQReportRedact(secrets);
         assert(!Has(clean, @"ghp_") && !Has(clean, @"dXNl") && !Has(clean, @"hunter2") && !Has(clean, @"pa55") && !Has(clean, @"MIIE"));
         assert(Has(WQReportRedact(@"a.m:3: error: expected ';'"), @"a.m:3: error: expected ';'"));
