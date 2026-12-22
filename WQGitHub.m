@@ -1483,6 +1483,14 @@ static NSString *WQGitBlobSHA(NSData *data)
 }
 
 // path -> bytes, written over what is there. Nothing is deleted.
+// GitHub takes at most 100 MB per file. The rest is what a phone can hold and
+// what GitHub lets one token send in an hour.
+static const NSUInteger WQApplyMaxFileBytes = 100 * 1024 * 1024;
+static const NSUInteger WQApplyMaxBytes = 1024 * 1024 * 1024;
+static const NSUInteger WQApplyMaxPatchBytes = 100 * 1024 * 1024;
+static const NSUInteger WQApplyMaxPatchFiles = 1000;
+static const NSUInteger WQApplyMaxFiles = 5000;
+
 static WQApplyMake WQApplyFiles(NSDictionary<NSString *, NSData *> *files)
 {
     return ^(NSString *__unused repo, NSDictionary *existing, WQApplyMade done) {
@@ -1786,14 +1794,6 @@ static void WQApplyPickRepo(UIViewController *from, NSString *title, void (^next
         }]];
     [from presentViewController:window animated:YES completion:nil];
 }
-
-// GitHub takes at most 100 MB per file. The rest is what a phone can hold and
-// what GitHub lets one token send in an hour.
-static const NSUInteger WQApplyMaxFileBytes = 100 * 1024 * 1024;
-static const NSUInteger WQApplyMaxBytes = 1024 * 1024 * 1024;
-static const NSUInteger WQApplyMaxPatchBytes = 100 * 1024 * 1024;
-static const NSUInteger WQApplyMaxPatchFiles = 1000;
-static const NSUInteger WQApplyMaxFiles = 5000;
 
 // The shared file's bytes, read while access to it lasts.
 static NSData *WQApplyRead(NSURL *url, NSUInteger limit)
