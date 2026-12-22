@@ -622,6 +622,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
+    if (tableView.isEditing) return;
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSDictionary *item = _items[(NSUInteger)indexPath.row];
     if (!self.repo || [item[@"type"] isEqualToString:@"dir"]) {
@@ -684,6 +685,155 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)wqSelect
+{
+    self.tableView.allowsMultipleSelectionDuringEditing = YES;
+    [self.tableView setEditing:YES animated:YES];
+    __weak typeof(self) weakSelf = self;
+    UIAction *move = [UIAction actionWithTitle:@"Move to Folder" image:[UIImage systemImageNamed:@"folder"] identifier:nil
+        handler:^(UIAction *__unused a) { [weakSelf wqMoveSelected]; }];
+    UIAction *del = [UIAction actionWithTitle:@"Delete" image:[UIImage systemImageNamed:@"trash"] identifier:nil
+        handler:^(UIAction *__unused a) { [weakSelf wqDeleteSelected]; }];
+    del.attributes = UIMenuElementAttributesDestructive;
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(wqEndSelect)],
+        [[UIBarButtonItem alloc] initWithTitle:@"Actions" menu:[UIMenu menuWithChildren:@[move, del]]]];
+}
+
+- (void)wqEndSelect
+{
+    [self.tableView setEditing:NO animated:YES];
+    [self addMenu];
+}
+
+- (NSArray<NSString *> *)wqSelected
+{
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSIndexPath *row in self.tableView.indexPathsForSelectedRows) [paths addObject:_items[(NSUInteger)row.row][@"path"]];
+    return paths;
+}
+
+- (void)wqDeleteSelected
+{
+    NSArray<NSString *> *paths = [self wqSelected];
+    if (!paths.count) return;
+    NSString *title = [NSString stringWithFormat:@"Delete %lu item(s)", (unsigned long)paths.count];
+    WQGHChoose(self, title, @[[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *__unused a) {
+        [self wqEndSelect];
+        [self commit:title plan:^NSArray *(NSDictionary *files, NSString **__unused problem) {
+            NSMutableArray *changes = [NSMutableArray array];
+            for (NSString *path in paths)
+                for (NSString *old in WQGHUnder(files, path)) [changes addObject:WQGHEntry(old, files[old], NSNull.null)];
+            return changes;
+        }];
+    }]]);
+}
+
+- (void)wqMoveSelected
+{
+    NSArray<NSString *> *paths = [self wqSelected];
+    if (!paths.count) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Move to Folder"
+        message:@"Leave empty for the top folder." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = self.path;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Commit" style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) {
+        NSString *folder = weakAlert.textFields.firstObject.text ?: @"";
+        if (folder.length && !WQGHGoodPath(folder)) { WQGHTell(self, @"That is not a valid path."); return; }
+        [self wqEndSelect];
+        [self commit:[NSString stringWithFormat:@"Move %lu item(s)", (unsigned long)paths.count]
+                plan:^NSArray *(NSDictionary *files, NSString **problem) {
+            NSMutableArray *changes = [NSMutableArray array];
+            for (NSString *from in paths) {
+                NSString *to = folder.length ? [NSString stringWithFormat:@"%@/%@", folder, from.lastPathComponent] : from.lastPathComponent;
+                if (WQGHUnder(files, to).count || [to hasPrefix:[from stringByAppendingString:@"/"]] || (folder.length && files[folder])) {
+                    *problem = [@"Cannot move to " stringByAppendingString:to];
+                    return nil;
+                }
+                for (NSString *old in WQGHUnder(files, from)) {
+                    NSDictionary *entry = files[old];
+                    [changes addObject:WQGHEntry([to stringByAppendingString:[old substringFromIndex:from.length]], entry, entry[@"sha"])];
+                    [changes addObject:WQGHEntry(old, entry, NSNull.null)];
+                }
+            }
+            return changes;
+        }];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)wqBranches
+{
+    NSString *repo = self.repo, *current = self.branch;
+    NSString *api = [@"/repos/" stringByAppendingString:repo];
+    WQGHPush(self, @"Branches", ^(WQGHRows done) {
+        WQGHSend(@"GET", [api stringByAppendingString:@"/branches?per_page=100"], nil, NO, ^(id json, NSString *error) {
+            NSMutableArray *rows = [NSMutableArray array];
+            [rows addObject:WQGHRow([@"New Branch from " stringByAppendingString:current], @"", ^(UIViewController *list) {
+                [self ask:@"Branch name" text:@"" done:^(NSString *name) {
+                    NSString *ref = [current stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet];
+                    WQGHSend(@"GET", [NSString stringWithFormat:@"%@/git/ref/heads/%@", api, ref], nil, NO, ^(id head, NSString *e1) {
+                        if (e1) { WQGHTell(list, e1); return; }
+                        WQGHSend(@"POST", [api stringByAppendingString:@"/git/refs"],
+                            @{@"ref": [@"refs/heads/" stringByAppendingString:name], @"sha": head[@"object"][@"sha"]}, NO,
+                            ^(id __unused r, NSString *e2) { if (e2) WQGHTell(list, e2); else [(WQGitHubList *)list load]; });
+                    });
+                }];
+            })];
+            for (NSDictionary *item in json) {
+                NSString *name = item[@"name"];
+                NSString *safe = [name stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet];
+                NSString *base = [current stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet];
+                [rows addObject:WQGHRow(name, [name isEqualToString:current] ? @"Current" : @"", ^(UIViewController *list) {
+                    NSMutableArray *actions = [NSMutableArray arrayWithObject:WQGHChoice(@"Browse", ^{
+                        WQGitHubController *next = [[WQGitHubController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+                        next.repo = repo;
+                        next.branch = name;
+                        next.path = @"";
+                        next.title = name;
+                        [list.navigationController pushViewController:next animated:YES];
+                    })];
+                    if (![name isEqualToString:current]) {
+                        [actions addObject:WQGHChoice(@"Compare with Current", ^{
+                            WQGHSend(@"GET", [NSString stringWithFormat:@"%@/compare/%@...%@", api, base, safe], nil, NO, ^(id diff, NSString *e) {
+                                NSMutableString *out = [NSMutableString stringWithString:e ?: @""];
+                                if (!e) [out appendFormat:@"%@ ahead, %@ behind
+
+", diff[@"ahead_by"], diff[@"behind_by"]];
+                                for (NSDictionary *f in diff[@"files"])
+                                    [out appendFormat:@"=== %@ (%@)
+%@
+
+", f[@"filename"], f[@"status"], WQGHText(f[@"patch"])];
+                                WQGHShowText(list, name, out);
+                            });
+                        })];
+                        [actions addObject:WQGHChoice([@"Merge into " stringByAppendingString:current], ^{
+                            WQGHSend(@"POST", [api stringByAppendingString:@"/merges"], @{@"base": current, @"head": name}, NO,
+                                ^(id __unused r, NSString *e) { WQGHTell(list, e ?: @"Merged."); });
+                        })];
+                        [actions addObject:[UIAlertAction actionWithTitle:@"Delete Branch" style:UIAlertActionStyleDestructive
+                            handler:^(UIAlertAction *__unused a) {
+                            WQGHChoose(list, [NSString stringWithFormat:@"Really delete %@? Unmerged commits can be lost.", name],
+                                @[WQGHChoice(@"Yes, Delete", ^{
+                                    WQGHSend(@"DELETE", [NSString stringWithFormat:@"%@/git/refs/heads/%@", api, safe], nil, NO,
+                                        ^(id __unused r, NSString *e) { if (e) WQGHTell(list, e); else [(WQGitHubList *)list load]; });
+                                })]);
+                        }]];
+                    }
+                    WQGHChoose(list, name, actions);
+                })];
+            }
+            done(rows, error);
+        });
+    });
+}
+
 - (void)create:(NSString *)path
 {
     [self commit:[@"Create " stringByAppendingString:path] plan:^NSArray *(NSDictionary *files, NSString **problem) {
@@ -714,6 +864,13 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
         return [UIAction actionWithTitle:title image:[UIImage systemImageNamed:symbol] identifier:nil handler:^(UIAction *__unused a) { run(); }];
     };
     NSArray *more = @[
+        item(@"Select", @"checkmark.circle", ^{ [weakSelf wqSelect]; }),
+        item(@"Branches", @"arrow.triangle.branch", ^{ [weakSelf wqBranches]; }),
+        item(@"Download Repo", @"arrow.down.circle", ^{
+            WQGHFetchShare(weakSelf, [NSString stringWithFormat:@"https://api.github.com/repos/%@/zipball/%@", weakSelf.repo,
+                [weakSelf.branch stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet]],
+                @"application/vnd.github+json", [weakSelf.repo.lastPathComponent stringByAppendingString:@".zip"]);
+        }),
         item(@"History", @"clock", ^{ WQGHHistory(weakSelf, weakSelf.repo, weakSelf.branch, weakSelf.path); }),
         item(@"Find Files", @"magnifyingglass", ^{ [weakSelf wqSearch:NO]; }),
         item(@"Search Text", @"text.magnifyingglass", ^{ [weakSelf wqSearch:YES]; }),
