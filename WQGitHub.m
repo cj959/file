@@ -1545,6 +1545,8 @@ static NSArray<NSString *> *WQRemoteRepoBranch(NSString *repoBranch)
 }
 
 
+@end
+
 // Shows every file affected and, for a write, the new text beside the current one.
 static void WQRemoteReview(UIViewController *from, NSDictionary *command, NSDictionary *seen, NSString *title)
 {
