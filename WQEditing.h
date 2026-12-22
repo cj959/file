@@ -17,4 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)confirmLeaveThen:(void (^)(void))proceed;
 @end
 
+// My Repos' first screen. It and the screens above it show the Windows button
+// where Back would be; swiping goes back.
+@protocol WQSwipeBackOnly <NSObject>
+@end
+
 NS_ASSUME_NONNULL_END

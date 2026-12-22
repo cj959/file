@@ -38,6 +38,7 @@
 #import "WQArchive.h"
 #import "WQTheme.h"
 #import "WQGitHub.h"
+#import "WQEditing.h"
 #import "WQSyntax.h"
 #import "WQMediaStream.h"
 #import "WQInspector.h"
@@ -6474,6 +6475,22 @@ static BOOL wq_windows_reopen(UIViewController *startScreen);
     // it is in one place on every screen. Sheets (Settings) have no tab bar
     // controller.
     BOOL windows = wq_windows_available() && self.tabBarController != nil;
+    BOOL repos = NO;
+    for (NSUInteger i = 1; depth != NSNotFound && i <= depth; i++)
+        if ([nav.viewControllers[i] conformsToProtocol:@protocol(WQSwipeBackOnly)]) repos = YES;
+    if (repos) {
+        static const NSInteger kReposTag = 0x5245504f;   // "REPO"
+        vc.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+        if (vc.toolbarItems.count) [nav setToolbarHidden:NO animated:animated];
+        // A screen with its own left button (the editor's Close) keeps it.
+        if (windows && (!left.count || (left.count == 1 && left.firstObject.tag == kReposTag))) {
+            UIBarButtonItem *item = wq_windows_bar_item();
+            item.tag = kReposTag;
+            vc.navigationItem.hidesBackButton = YES;
+            vc.navigationItem.leftBarButtonItems = @[item];
+            return;
+        }
+    }
     // On every screen above a tab's start, so it is always in the same place:
     // on iPhone the tab bar is hidden while browsing.
     if (depth == NSNotFound || depth < 1) {
@@ -9117,7 +9134,7 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     __weak typeof(self) weakRepos = self;
     [_contentStack addArrangedSubview:[UIButton buttonWithConfiguration:repos primaryAction:
         [UIAction actionWithHandler:^(UIAction *__unused a) {
-            [weakRepos presentViewController:wq_github_controller() animated:YES completion:nil];
+            [weakRepos.navigationController pushViewController:wq_github_controller() animated:YES];
         }]]];
     [_contentStack addArrangedSubview:[self buildFooter]];
 

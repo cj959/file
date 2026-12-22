@@ -7,7 +7,7 @@
 
 #import <UIKit/UIKit.h>
 
-// A navigation controller to present: sign in, repositories, folders, files.
+// The My Repos screen, to push: sign in, repositories, folders, files.
 UIViewController *_Nonnull wq_github_controller(void);
 // A file shared to the app: shows what a patch, ZIP or file would change in a
 // repository and offers to commit it. A ZIP can be an inspector instead.

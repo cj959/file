@@ -11,6 +11,7 @@
 #import "WQDiff.h"
 #import "WQMerge.h"
 #import "WQHistory.h"
+#import "WQEditing.h"
 #import "WQArchive.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -213,7 +214,7 @@ static NSMutableDictionary *WQGHStaged(NSString *repo, NSString *branch)
 }
 
 // Text viewer and editor. Save commits or stages; a commit is refused if the file changed on GitHub.
-@interface WQGitHubEditor : UIViewController
+@interface WQGitHubEditor : UIViewController <WQUnsavedEditing>
 @property (nonatomic, copy) NSString *repo, *branch, *path, *sha;
 - (BOOL)unsaved;
 - (void)leave;
@@ -313,17 +314,29 @@ static NSMutableDictionary *WQGHStaged(NSString *repo, NSString *branch)
 - (void)leave
 {
     if (!self.unsaved) { [self.navigationController popViewControllerAnimated:YES]; return; }
+    __weak typeof(self) weakSelf = self;
+    [self confirmLeaveThen:^{ [weakSelf.navigationController popViewControllerAnimated:YES]; }];
+}
+
+// Swiping back, Home and closing a window ask through these.
+- (BOOL)wq_needsLeaveConfirmation
+{
+    return self.unsaved;
+}
+
+- (void)confirmLeaveThen:(void (^)(void))proceed
+{
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Discard changes?" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Keep Editing" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Discard" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *__unused a) {
-        [self.navigationController popViewControllerAnimated:YES];
+        proceed();
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end
 
-// The window My Repos and the share sheet open in. Swiping it down goes back one
+// The window a shared file opens in. Swiping it down goes back one
 // page, and closes it from the first page. It does neither while a change is
 // being written, and asks first in an editor with unsaved text.
 @interface WQGitHubWindow : UINavigationController <UIAdaptivePresentationControllerDelegate>
@@ -1075,7 +1088,7 @@ static void WQGHFind(UIViewController *from, NSString *repo, NSString *branch, N
 static void WQApplyPaste(UIViewController *from, NSString *repo, NSString *branch);
 static void WQBranchReview(UIViewController *from, NSString *repo, NSString *source, NSString *target);
 
-@interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate, UISearchResultsUpdating>
+@interface WQGitHubController : UITableViewController <UIDocumentPickerDelegate, UISearchBarDelegate, UISearchResultsUpdating, WQSwipeBackOnly>
 @property (nonatomic, copy) NSString *repo, *path, *branch;
 @end
 
@@ -1093,8 +1106,6 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     [super viewDidLoad];
     self.title = self.path.length ? self.path.lastPathComponent : self.repo ?: @"My Repos";
     if (!self.repo) {
-        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
-            initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(close)];
         __weak typeof(self) weakSelf = self;
         UIAction *(^item)(NSString *, void (^)(void)) = ^(NSString *title, void (^run)(void)) {
             return [UIAction actionWithTitle:title image:nil identifier:nil handler:^(UIAction *__unused a) { run(); }];
@@ -1117,6 +1128,16 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(load) forControlEvents:UIControlEventValueChanged];
     if (self.repo) {
+        // Where you are, under the search bar.
+        UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 32)];
+        UILabel *where = [[UILabel alloc] initWithFrame:CGRectInset(header.bounds, 32, 0)];
+        where.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        where.text = self.path.length ? [NSString stringWithFormat:@"%@/%@", self.repo, self.path] : self.repo;
+        where.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        where.textColor = UIColor.secondaryLabelColor;
+        where.lineBreakMode = NSLineBreakByTruncatingHead;
+        [header addSubview:where];
+        self.tableView.tableHeaderView = header;
         [self addMenu];
         UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
         search.searchBar.delegate = self;
@@ -1141,7 +1162,6 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     [self load];
 }
 
-- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 // In a repo the patch goes to the branch on screen; in My Repos you pick one.
 - (void)wqPaste { WQApplyPaste(self, self.repo, self.branch); }
@@ -3237,7 +3257,5 @@ void wq_github_open_shared(UIViewController *from, NSURL *url, void (^inspector)
 
 UIViewController *wq_github_controller(void)
 {
-    WQGitHubController *root = [[WQGitHubController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    UINavigationController *window = [[WQGitHubWindow alloc] initWithRootViewController:root];
-    return window;
+    return [[WQGitHubController alloc] initWithStyle:UITableViewStyleInsetGrouped];
 }
