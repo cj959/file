@@ -116,8 +116,6 @@
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>15.0</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Wi-Fi Sharing lets browsers on your network open the folder you share.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
