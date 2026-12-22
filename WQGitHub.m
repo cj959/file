@@ -1838,8 +1838,8 @@ static void WQBuildShowErrors(NSString *repo, NSNumber *run, NSUInteger tries)
             NSString *log = file ? [NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:NULL] : nil;
             text.text = log ? WQBuildErrorLines(log) : failed ?: @"The log could not be read.";
             if (!file) return;
-            weakPage.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Full Log"
-                primaryAction:[UIAction actionWithHandler:^(UIAction *__unused a) { if (weakPage) WQGHShare(weakPage, file); }]];
+            weakPage.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithPrimaryAction:
+                [UIAction actionWithTitle:@"Full Log" image:nil identifier:nil handler:^(UIAction *__unused a) { if (weakPage) WQGHShare(weakPage, file); }]];
         });
     });
 }
