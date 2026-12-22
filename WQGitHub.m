@@ -623,6 +623,8 @@ static void WQGHHistory(UIViewController *from, NSString *repo, NSString *branch
     });
 }
 
+static void WQBuildOffer(UIViewController *from, NSString *repo, NSString *sha);
+
 static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch)
 {
     NSString *api = [NSString stringWithFormat:@"/repos/%@/actions", repo];
@@ -636,7 +638,10 @@ static void WQGHActions(UIViewController *from, NSString *repo, NSString *branch
                         for (NSDictionary *flow in all[@"workflows"])
                             [flows addObject:WQGHRow(flow[@"name"], flow[@"path"], ^(UIViewController *page) {
                                 WQGHSend(@"POST", [NSString stringWithFormat:@"%@/workflows/%@/dispatches", api, flow[@"id"]],
-                                    @{@"ref": branch}, NO, ^(id __unused r, NSString *failed) { WQGHTell(page, failed ?: @"Started."); });
+                                    @{@"ref": branch}, NO, ^(id __unused r, NSString *failed) {
+                                    if (!failed && [flow[@"path"] hasSuffix:@"build.yml"]) WQBuildOffer(page, repo, nil);
+                                    else WQGHTell(page, failed ?: @"Started.");
+                                });
                             })];
                         loaded(flows, e);
                     });
@@ -1730,7 +1735,7 @@ static void WQBuildResult(UIViewController *from, NSString *repo, NSString *bran
             }
             [rows addObject:WQGHRow(@"Start build.yml", [@"On " stringByAppendingString:branch], ^(UIViewController *list) {
                 WQGHSend(@"POST", [api stringByAppendingString:@"/actions/workflows/build.yml/dispatches"], @{@"ref": branch}, YES,
-                    ^(id __unused r, NSString *e) { WQGHTell(list, e ?: @"Started. Pull to refresh in a moment."); });
+                    ^(id __unused r, NSString *e) { if (e) WQGHTell(list, e); else WQBuildOffer(list, repo, nil); });
             })];
             done(rows, error);
         });
@@ -1782,7 +1787,8 @@ static void WQBuildNotify(NSString *title, NSString *body, NSString *sha)
 // iOS suspends a background app unless it plays audio, so loop silence while
 // a build is watched. It mixes with other audio.
 static AVAudioPlayer *WQBuildSilence;
-static NSUInteger WQBuildWatches;
+// Only the newest watch counts; starting one retires the one before.
+static NSUInteger WQBuildCurrent;
 
 static void WQBuildStayAwake(void)
 {
@@ -1803,42 +1809,52 @@ static void WQBuildStayAwake(void)
 }
 
 // polls counts requests, not minutes, so time spent paused does not use it up.
-static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, UIBackgroundTaskIdentifier task)
+// Follows the repository's latest build, which may be newer than commit sha.
+// sha is nil for a build started by hand.
+static void WQBuildWatch(NSString *repo, NSString *sha, NSUInteger polls, NSUInteger watch, UIBackgroundTaskIdentifier task)
 {
-    NSString *address = [NSString stringWithFormat:@"/repos/%@/actions/runs?head_sha=%@", repo, sha];
+    NSString *address = [NSString stringWithFormat:@"/repos/%@/actions/runs?per_page=30", repo];
     WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *__unused error) {
+        if (watch != WQBuildCurrent) {
+            if (task != UIBackgroundTaskInvalid) [UIApplication.sharedApplication endBackgroundTask:task];
+            return;
+        }
         NSArray *runs = [json isKindOfClass:NSDictionary.class] ? json[@"workflow_runs"] : nil;
-        // The app build is what matters; without one, wait for every run.
+        // The app build is what matters; without one, take any run.
         NSArray *wanted = [runs filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"path ENDSWITH %@", @"build.yml"]];
         if (!wanted.count) wanted = runs;
-        BOOL over = wanted.count > 0;
-        NSMutableArray *results = [NSMutableArray array];
+        NSDictionary *latest = nil;
+        // By hand: give GitHub two polls to list the new run.
+        BOOL listed = !sha && polls >= 2;
         for (NSDictionary *run in wanted) {
-            if (![run[@"status"] isEqual:@"completed"]) over = NO;
-            else [results addObject:[NSString stringWithFormat:@"%@: %@", run[@"name"], run[@"conclusion"]]];
+            if ([run[@"head_sha"] isEqual:sha]) listed = YES;
+            // A run that was started again counts from its new start.
+            if (!latest || [WQGHText(run[@"run_started_at"]) compare:WQGHText(latest[@"run_started_at"])] == NSOrderedDescending)
+                latest = run;
         }
-        // About 3 minutes with no run at all, or about an hour in total.
-        BOOL none = runs && !runs.count && polls >= 12;
-        if (over || none || polls >= 240) {
-            if (--WQBuildWatches == 0) { [WQBuildSilence stop]; WQBuildSilence = nil; }
-        }
-        if (over) WQBuildNotify(@"Build finished", [results componentsJoinedByString:@", "], sha);
-        else if (none) WQBuildNotify(@"No build started", repo, sha);
-        else if (polls >= 240) WQBuildNotify(@"Stopped watching the build", repo, sha);
+        BOOL over = listed && [latest[@"status"] isEqual:@"completed"];
+        // About 3 minutes without the run, or about an hour in total.
+        BOOL none = runs && !listed && polls >= 12;
+        if (over) WQBuildNotify(@"Build finished", [NSString stringWithFormat:@"%@ #%@: %@",
+            latest[@"name"], latest[@"run_number"], latest[@"conclusion"]], repo);
+        else if (none) WQBuildNotify(@"No build started", repo, repo);
+        else if (polls >= 240) WQBuildNotify(@"Stopped watching the build", repo, repo);
         else {
             WQBuildStayAwake();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                WQBuildWatch(repo, sha, polls + 1, task);
+                WQBuildWatch(repo, sha, polls + 1, watch, task);
             });
             return;
         }
+        [WQBuildSilence stop];
+        WQBuildSilence = nil;
         if (task != UIBackgroundTaskInvalid) [UIApplication.sharedApplication endBackgroundTask:task];
     });
 }
 
 static void WQBuildOffer(UIViewController *from, NSString *repo, NSString *sha)
 {
-    WQGHChoose(from, @"Committed. Notify you when the build finishes?", @[WQGHChoice(@"Notify Me", ^{
+    WQGHChoose(from, @"Notify you when the build finishes?", @[WQGHChoice(@"Notify Me", ^{
         static WQBuildAlerts *alerts;
         if (!alerts) alerts = [WQBuildAlerts new];
         UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
@@ -1852,9 +1868,8 @@ static void WQBuildOffer(UIViewController *from, NSString *repo, NSString *sha)
                 task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"WQ build alert" expirationHandler:^{
                     [UIApplication.sharedApplication endBackgroundTask:task];
                 }];
-                WQBuildWatches++;
                 WQBuildStayAwake();
-                WQBuildWatch(repo, sha, 0, task);
+                WQBuildWatch(repo, sha, 0, ++WQBuildCurrent, task);
             });
         }];
     })]);
