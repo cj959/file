@@ -10419,6 +10419,7 @@ static void wq_setup_hotdog_carrier(UIViewController *host, UIView *source, void
 @implementation WQPrismSettingsViewController {
     // Read off the main thread when the screen appears (keychain, a scan of
     // the inspectors folder), not while a cell is configured.
+    NSString *_inspectorsSummary;
 }
 
 - (instancetype)init
