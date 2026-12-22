@@ -12,6 +12,10 @@ Check an item only after its acceptance criteria are implemented, tested and ver
   - Verified: macOS test suite and iOS build passed on `e99f08e`. Clipboard failure has a host test.
   - Remaining: check on a device with a refused patch.
 - [ ] **3. Red/green diff preview.** Additions and removals before applying, file navigation, enough context.
+  - Done: tapping a file in Review shows a line diff of what Apply would commit, with 5 lines of context, +/− counts, next change and previous/next file.
+  - Verified: `WQDiffTests`, `WQReportTests` and `WQPatchTests` pass on Linux (GNUstep, without ARC).
+  - Limits: a rename shows as one deleted and one new file; non-text and files over 5 MB are not shown line by line; at most 5000 diff rows.
+  - Remaining: macOS test suite and iOS build (the screen itself has not been compiled), then check on a device.
 - [ ] **4. Apply, build, and offer merge.** New branch, build and tests, merge offered only after success. Never auto-merge a failed or unverified build.
 - [ ] **5. Apply from an agent's branch.** Source and target, changed files, diff, safe conflict handling. No patch file needed.
 - [ ] **6. One-tap undo.** Explains what is reverted, protects later changes, refuses ambiguous reversals.

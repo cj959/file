@@ -8,6 +8,7 @@
 #import "WQGitHub.h"
 #import "WQPatch.h"
 #import "WQReport.h"
+#import "WQDiff.h"
 #import "WQArchive.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -1944,28 +1945,175 @@ static void WQBuildResult(UIViewController *from, NSString *repo, NSString *bran
     });
 }
 
+// One file of a review, as a red and green diff of exactly what Apply commits.
+@interface WQGitHubDiff : UIViewController
+@property (nonatomic, copy) NSDictionary *ready;
+@property (nonatomic) NSUInteger index;
+@end
+
+@implementation WQGitHubDiff {
+    UITextView *_text;
+    NSMutableArray<NSNumber *> *_marks;
+    NSUInteger _mark, _generation;
+    UIBarButtonItem *_previous, *_next, *_change;
+}
+
+- (void)loadView
+{
+    _text = [UITextView new];
+    _text.editable = NO;
+    _text.alwaysBounceVertical = YES;
+    self.view = _text;
+}
+
+- (UIBarButtonItem *)button:(NSString *)image label:(NSString *)label action:(SEL)action
+{
+    UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:image]
+        style:UIBarButtonItemStylePlain target:self action:action];
+    item.accessibilityLabel = label;
+    return item;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    _previous = [self button:@"chevron.left" label:@"Previous file" action:@selector(previousFile)];
+    _next = [self button:@"chevron.right" label:@"Next file" action:@selector(nextFile)];
+    _change = [self button:@"chevron.down" label:@"Next change" action:@selector(nextChange)];
+    UIBarButtonItem *space = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:NULL];
+    self.toolbarItems = @[_previous, space, _change, space, _next];
+    [self showFile];
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+    [super viewWillAppear:animated];
+    [self.navigationController setToolbarHidden:NO animated:animated];
+}
+
+- (void)viewWillDisappear:(BOOL)animated
+{
+    [super viewWillDisappear:animated];
+    [self.navigationController setToolbarHidden:YES animated:animated];
+}
+
+- (void)previousFile { if (_index) { _index--; [self showFile]; } }
+- (void)nextFile { if (_index + 1 < [_ready[@"changes"] count]) { _index++; [self showFile]; } }
+
+- (void)nextChange
+{
+    if (!_marks.count) return;
+    _mark = (_mark + 1) % _marks.count;
+    NSUInteger at = _marks[_mark].unsignedIntegerValue;
+    [_text scrollRangeToVisible:NSMakeRange(at, MIN((NSUInteger)600, _text.textStorage.length - at))];
+}
+
+- (void)say:(NSString *)message
+{
+    _text.text = message;
+    _text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    _text.textColor = UIColor.secondaryLabelColor;
+}
+
+- (void)showFile
+{
+    NSArray *changes = _ready[@"changes"];
+    NSDictionary *change = changes[_index], *old = _ready[@"existing"][change[@"path"]];
+    NSUInteger generation = ++_generation;
+    self.title = [change[@"path"] lastPathComponent];
+    _previous.enabled = _index > 0;
+    _next.enabled = _index + 1 < changes.count;
+    _change.enabled = NO;
+    _marks = [NSMutableArray array];
+    [self say:@"Loading…"];
+    __weak typeof(self) weakSelf = self;
+    // A side of the diff: the bytes given, or else the named blob. A side that
+    // cannot be read must not pass for an empty one.
+    void (^side)(NSDictionary *, void (^)(NSData *)) = ^(NSDictionary *entry, void (^got)(NSData *)) {
+        NSData *data = entry[@"data"] ?: [entry[@"content"] dataUsingEncoding:NSUTF8StringEncoding];
+        id sha = entry[@"sha"];
+        if (data) { got(data); return; }
+        if ([entry[@"mode"] isEqual:@"160000"] && sha != NSNull.null && sha) {
+            got([[NSString stringWithFormat:@"Subproject commit %@\n", sha] dataUsingEncoding:NSUTF8StringEncoding]);
+            return;
+        }
+        if (!sha || sha == NSNull.null) { got([NSData data]); return; }
+        WQGHSend(@"GET", [NSString stringWithFormat:@"%@/blobs/%@", weakSelf.ready[@"git"], sha], nil, YES,
+            ^(id bytes, NSString *error) {
+            WQGitHubDiff *page = weakSelf;
+            if (!page || page->_generation != generation) return;
+            if (error) [page say:[NSString stringWithFormat:@"Could not load this file, so its changes are not shown.\n\n%@", error]];
+            else got(bytes);
+        });
+    };
+    side(old, ^(NSData *before) {
+        side(change, ^(NSData *after) { [weakSelf render:change old:old before:before after:after]; });
+    });
+}
+
+- (void)render:(NSDictionary *)change old:(NSDictionary *)old before:(NSData *)before after:(NSData *)after
+{
+    const NSUInteger mostBytes = 5 * 1024 * 1024, mostRows = 5000;
+    BOOL gone = change[@"sha"] == NSNull.null;
+    NSMutableString *head = [NSMutableString stringWithFormat:@"%@\nFile %lu of %lu · %@", change[@"path"],
+        (unsigned long)_index + 1, (unsigned long)[_ready[@"changes"] count], gone ? @"Deleted" : old ? @"Changed" : @"New file"];
+    if (old && !gone && ![old[@"mode"] isEqual:change[@"mode"]])
+        [head appendFormat:@"\nMode %@ becomes %@", old[@"mode"], change[@"mode"]];
+    NSString *was = before.length <= mostBytes ? [[NSString alloc] initWithData:before encoding:NSUTF8StringEncoding] : nil;
+    NSString *is = after.length <= mostBytes ? [[NSString alloc] initWithData:after encoding:NSUTF8StringEncoding] : nil;
+    NSArray *rows = nil;
+    if (!was || !is) {
+        [head appendFormat:@"\nNot shown line by line: not text, or over 5 MB.\nNow: %lu bytes. After: %lu bytes.",
+            (unsigned long)before.length, (unsigned long)after.length];
+    } else {
+        rows = WQDiffLines(was, is, 5);
+        NSUInteger added = 0, removed = 0;
+        for (NSDictionary *row in rows) {
+            if ([row[@"kind"] isEqual:@"+"]) added++;
+            if ([row[@"kind"] isEqual:@"-"]) removed++;
+        }
+        [head appendFormat:@" · +%lu −%lu", (unsigned long)added, (unsigned long)removed];
+        NSString *end = WQDiffEndNote(was, is);
+        if (end) [head appendFormat:@"\n%@", end];
+        if (!rows.count && !end) [head appendString:@"\nNo lines change."];
+        if (rows.count > mostRows)
+            [head appendFormat:@"\nOnly the first %lu of %lu diff lines are shown. Check the rest elsewhere before applying.",
+                (unsigned long)mostRows, (unsigned long)rows.count];
+    }
+    UIFont *font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    NSDictionary *plain = @{NSFontAttributeName: font, NSForegroundColorAttributeName: UIColor.labelColor};
+    NSDictionary *quiet = @{NSFontAttributeName: font, NSForegroundColorAttributeName: UIColor.secondaryLabelColor};
+    NSMutableAttributedString *out = [[NSMutableAttributedString alloc]
+        initWithString:[head stringByAppendingString:@"\n\n"] attributes:quiet];
+    BOOL inChange = NO;
+    NSUInteger shown = MIN(rows.count, mostRows);
+    for (NSUInteger i = 0; i < shown; i++) {
+        NSDictionary *row = rows[i];
+        NSString *kind = row[@"kind"];
+        BOOL added = [kind isEqual:@"+"], removed = [kind isEqual:@"-"];
+        if ((added || removed) && !inChange) [_marks addObject:@(out.length)];
+        inChange = added || removed;
+        NSMutableDictionary *look = [([kind isEqual:@"@"] ? quiet : plain) mutableCopy];
+        if (inChange)
+            look[NSBackgroundColorAttributeName] = [(added ? UIColor.systemGreenColor : UIColor.systemRedColor) colorWithAlphaComponent:0.22];
+        [out appendAttributedString:[[NSAttributedString alloc]
+            initWithString:[WQDiffShown(row) stringByAppendingString:@"\n"] attributes:look]];
+    }
+    _text.attributedText = out;
+    [_text setContentOffset:CGPointMake(0, -_text.adjustedContentInset.top) animated:NO];
+    // The first press goes to the first change.
+    _mark = _marks.count ? _marks.count - 1 : 0;
+    _change.enabled = _marks.count > 0;
+}
+
+@end
+
 static void WQApplyShowChange(UIViewController *from, NSDictionary *ready, NSDictionary *change)
 {
-    NSString *path = change[@"path"];
-    NSDictionary *old = ready[@"existing"][path];
-    if ([change[@"mode"] isEqual:@"160000"]) {
-        WQGHShowText(from, path.lastPathComponent, [NSString stringWithFormat:@"=== Submodule commit\nNEW: %@\nCURRENT: %@",
-            change[@"sha"] == NSNull.null ? @"(deleted)" : change[@"sha"], old[@"sha"] ?: @"(none)"]);
-        return;
-    }
-    NSData *data = change[@"data"] ?: [change[@"content"] dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *proposed = change[@"sha"] == NSNull.null ? @"(deleted)"
-        : !data ? @"(same content as before)"
-        : [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
-            ?: [NSString stringWithFormat:@"(not text, %lu bytes)", (unsigned long)data.length];
-    void (^show)(NSString *) = ^(NSString *current) {
-        WQGHShowText(from, path.lastPathComponent, [NSString stringWithFormat:@"=== NEW\n%@\n\n=== CURRENT\n%@", proposed, current]);
-    };
-    if (!old) { show(@"(none)"); return; }
-    WQGHSend(@"GET", [NSString stringWithFormat:@"%@/blobs/%@", ready[@"git"], old[@"sha"]], nil, YES, ^(id now, NSString *error) {
-        if (error) { show(error); return; }
-        show([[NSString alloc] initWithData:now encoding:NSUTF8StringEncoding] ?: @"(not text)");
-    });
+    WQGitHubDiff *page = [WQGitHubDiff new];
+    page.ready = ready;
+    page.index = [ready[@"changes"] indexOfObjectIdenticalTo:change];
+    [from.navigationController pushViewController:page animated:YES];
 }
 
 // Build alerts are local notifications: the app asks GitHub every 15 seconds.
