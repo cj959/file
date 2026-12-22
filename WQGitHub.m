@@ -424,6 +424,55 @@ static void WQGHRestore(UIViewController *from, NSString *repo, NSString *branch
     });
 }
 
+// One new commit that takes back what commit sha changed. History is kept.
+// Refused if a file it changed has been changed again since.
+static void WQGHUndo(UIViewController *list, NSString *repo, NSString *branch, NSString *message, NSString *sha,
+                     NSString *tree, NSString *parent)
+{
+    NSString *git = [NSString stringWithFormat:@"/repos/%@/git", repo];
+    // The files of one tree, by path.
+    void (^files)(NSString *, void (^)(NSDictionary *, NSString *)) = ^(NSString *of, void (^got)(NSDictionary *, NSString *)) {
+        WQGHSend(@"GET", [NSString stringWithFormat:@"%@/trees/%@?recursive=1", git, of], nil, NO, ^(id json, NSString *error) {
+            if (error || [json[@"truncated"] boolValue]) { got(nil, error ?: @"This repository is too large to change here."); return; }
+            NSMutableDictionary *found = [NSMutableDictionary dictionary];
+            for (NSDictionary *entry in json[@"tree"])
+                if (![entry[@"type"] isEqualToString:@"tree"]) found[entry[@"path"]] = entry;
+            got(found, nil);
+        });
+    };
+    WQGHSend(@"GET", [NSString stringWithFormat:@"%@/commits/%@", git, parent], nil, NO, ^(id before, NSString *e1) {
+        if (e1) { WQGHTell(list, e1); return; }
+        files(before[@"tree"][@"sha"], ^(NSDictionary *old, NSString *e2) {
+            if (e2) { WQGHTell(list, e2); return; }
+            files(tree, ^(NSDictionary *made, NSString *e3) {
+                if (e3) { WQGHTell(list, e3); return; }
+                BOOL (^same)(NSDictionary *, NSDictionary *) = ^BOOL(NSDictionary *a, NSDictionary *b) {
+                    return (!a && !b) || (a && b && [a[@"sha"] isEqual:b[@"sha"]] && [a[@"mode"] isEqual:b[@"mode"]]);
+                };
+                NSString *title = [@"Revert " stringByAppendingString:[message componentsSeparatedByString:@"\n"].firstObject];
+                NSString *full = [NSString stringWithFormat:@"%@\n\nThis reverts commit %@.", title, sha];
+                WQGHRun(list, repo, branch, full, ^NSArray *(NSDictionary *now, NSString **problem) {
+                    NSMutableSet *paths = [NSMutableSet setWithArray:old.allKeys];
+                    [paths addObjectsFromArray:made.allKeys];
+                    NSMutableArray *changes = [NSMutableArray array];
+                    for (NSString *path in paths) {
+                        if (same(old[path], made[path]) || same(now[path], old[path])) continue;
+                        if (!same(now[path], made[path])) {
+                            *problem = [NSString stringWithFormat:@"%@ was changed again after this commit. Nothing was undone.", path];
+                            return nil;
+                        }
+                        [changes addObject:old[path] ? WQGHEntry(path, old[path], old[path][@"sha"])
+                                                     : WQGHEntry(path, now[path], NSNull.null)];
+                    }
+                    return changes;
+                }, ^{
+                    [(WQGitHubList *)list load];
+                });
+            });
+        });
+    });
+}
+
 static void WQGHHistory(UIViewController *from, NSString *repo, NSString *branch, NSString *path)
 {
     NSString *address = [NSString stringWithFormat:@"/repos/%@/commits?per_page=100&sha=%@&path=%@", repo, WQGHQuery(branch), WQGHQuery(path)];
@@ -433,7 +482,7 @@ static void WQGHHistory(UIViewController *from, NSString *repo, NSString *branch
             for (NSDictionary *item in json) {
                 NSString *sha = item[@"sha"], *tree = item[@"commit"][@"tree"][@"sha"];
                 [rows addObject:WQGHRow(item[@"commit"][@"message"], item[@"commit"][@"author"][@"date"], ^(UIViewController *list) {
-                    WQGHChoose(list, [sha substringToIndex:7], @[
+                    NSMutableArray *choices = [NSMutableArray arrayWithArray:@[
                         WQGHChoice(@"View Changes", ^{
                             WQGHSend(@"GET", [NSString stringWithFormat:@"/repos/%@/commits/%@", repo, sha], nil, NO, ^(id commit, NSString *e) {
                                 NSMutableString *out = [NSMutableString stringWithString:e ?: @""];
@@ -442,7 +491,16 @@ static void WQGHHistory(UIViewController *from, NSString *repo, NSString *branch
                                 WQGHShowText(list, @"Changes", out);
                             });
                         }),
-                        WQGHChoice(@"Restore This Version", ^{ WQGHRestore(list, repo, branch, path, tree); })]);
+                        WQGHChoice(@"Restore This Version", ^{ WQGHRestore(list, repo, branch, path, tree); })]];
+                    // A merge or the first commit has no single "before" to go back to.
+                    NSArray *parents = item[@"parents"];
+                    if (parents.count == 1) [choices addObject:WQGHChoice(@"Undo This Commit", ^{
+                        WQGHChoose(list, [NSString stringWithFormat:@"Undo %@ on %@? This adds a new commit.", [sha substringToIndex:7], branch],
+                            @[WQGHChoice(@"Yes, Undo", ^{
+                                WQGHUndo(list, repo, branch, item[@"commit"][@"message"], sha, tree, parents.firstObject[@"sha"]);
+                            })]);
+                    })];
+                    WQGHChoose(list, [sha substringToIndex:7], choices);
                 })];
             }
             done(rows, error);
