@@ -1454,3 +1454,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "Įkėlimas nepavyko: ryšys nutrūko. Laikykite WQ Files atidarytą ir ekrane, kol įkėlimas baigsis.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Dalijimasis sustabdytas, nes WQ Files perėjo į foną. Dar vykęs įkėlimas nebuvo baigtas.";
 "Compact List" = "Kompaktiškas sąrašas";
+"My Repos" = "My Repos";

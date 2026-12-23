@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "Augšupielāde neizdevās: savienojums pārtrūka. Turiet WQ Files atvērtu un ekrānā, līdz augšupielāde beidzas.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Kopīgošana tika apturēta, jo WQ Files pārgāja fonā. Augšupielāde, kas vēl notika, netika pabeigta.";
 "Compact List" = "Kompakts saraksts";
+"My Repos" = "My Repos";

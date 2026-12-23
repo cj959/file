@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "Nahrávanie zlyhalo: spojenie sa prerušilo. Nechajte WQ Files otvorený na obrazovke, kým sa nahrávanie neskončí.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Zdieľanie sa zastavilo, pretože WQ Files prešiel na pozadie. Nahrávanie, ktoré ešte prebiehalo, sa nedokončilo.";
 "Compact List" = "Kompaktný zoznam";
+"My Repos" = "My Repos";

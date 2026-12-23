@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "อัปโหลดไม่สำเร็จ: การเชื่อมต่อขาดหาย เปิด WQ Files ค้างไว้บนหน้าจอจนกว่าการอัปโหลดจะเสร็จ";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "หยุดแชร์แล้วเพราะ WQ Files ไปทำงานเบื้องหลัง การอัปโหลดที่ยังทำอยู่ไม่เสร็จ";
 "Compact List" = "รายการแบบกะทัดรัด";
+"My Repos" = "My Repos";

@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "Качването е неуспешно: връзката прекъсна. Дръжте WQ Files отворен и на екрана, докато качването приключи.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Споделянето беше спряно, защото WQ Files премина във фонов режим. Качване, което още течеше, не завърши.";
 "Compact List" = "Компактен списък";
+"My Repos" = "My Repos";

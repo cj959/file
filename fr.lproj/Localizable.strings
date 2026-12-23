@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "Échec du téléversement : la connexion a été perdue. Gardez WQ Files ouverte et à l'écran jusqu'à la fin du téléversement.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Le partage a été arrêté parce que WQ Files est passée en arrière-plan. Un téléversement encore en cours n'a pas abouti.";
 "Compact List" = "Liste compacte";
+"My Repos" = "My Repos";

@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "بارگذاری ناموفق بود: اتصال قطع شد. WQ Files را تا پایان بارگذاری باز و روی صفحه نگه دارید.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "اشتراک‌گذاری متوقف شد زیرا WQ Files به پس‌زمینه رفت. بارگذاری‌ای که هنوز در جریان بود تمام نشد.";
 "Compact List" = "فهرست فشرده";
+"My Repos" = "My Repos";

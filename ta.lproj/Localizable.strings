@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "பதிவேற்றம் தோல்வியடைந்தது: இணைப்பு துண்டிக்கப்பட்டது. பதிவேற்றம் முடியும் வரை WQ Files-ஐத் திறந்து திரையில் வைத்திருங்கள்.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "WQ Files பின்னணிக்குச் சென்றதால் பகிர்வு நிறுத்தப்பட்டது. நடந்துகொண்டிருந்த ஒரு பதிவேற்றம் முடியவில்லை.";
 "Compact List" = "சுருக்கமான பட்டியல்";
+"My Repos" = "My Repos";

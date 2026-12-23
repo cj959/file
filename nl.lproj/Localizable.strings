@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "Uploaden mislukt: de verbinding is verbroken. Houd WQ Files open en op het scherm tot het uploaden klaar is.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Het delen is gestopt omdat WQ Files naar de achtergrond ging. Een upload die nog bezig was, is niet voltooid.";
 "Compact List" = "Compacte lijst";
+"My Repos" = "My Repos";

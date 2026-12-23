@@ -1454,3 +1454,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "アップロードに失敗しました: 接続が切れました。アップロードが終わるまで WQ Files を開いたまま画面に表示しておいてください。";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "WQ Files がバックグラウンドに移動したため、共有を停止しました。実行中のアップロードは完了しませんでした。";
 "Compact List" = "コンパクトなリスト";
+"My Repos" = "My Repos";

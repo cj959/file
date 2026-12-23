@@ -9127,15 +9127,6 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     [self placeFavorites];
 
     [self buildSystemSection];
-    UIButtonConfiguration *repos = [UIButtonConfiguration grayButtonConfiguration];
-    repos.title = @"My Repos";
-    repos.image = [UIImage systemImageNamed:@"shippingbox"];
-    repos.imagePadding = 8;
-    __weak typeof(self) weakRepos = self;
-    [_contentStack addArrangedSubview:[UIButton buttonWithConfiguration:repos primaryAction:
-        [UIAction actionWithHandler:^(UIAction *__unused a) {
-            [weakRepos.navigationController pushViewController:wq_github_controller() animated:YES];
-        }]]];
     [_contentStack addArrangedSubview:[self buildFooter]];
 
     _contentStack.spacing = 12;
@@ -9926,7 +9917,8 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
 - (void)openTab:(NSInteger)index
 {
     // Each window has its own tabs (#121): the tool's tab of this window.
-    if (self.tabBarController) {
+    // Apps has no tab of its own: it opens on top of Home.
+    if (self.tabBarController && index != 1) {
         self.tabBarController.selectedIndex = index;
         return;
     }
@@ -10810,7 +10802,8 @@ static UITabBarItem *wq_home_tab_item(void)
 static UITabBarItem *wq_window_tab_item(NSUInteger tab)
 {
     switch (tab) {
-        case 1: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Apps") image:[UIImage systemImageNamed:@"square.grid.3x3.fill"] tag:1];
+        case 1: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"My Repos")
+            image:[UIImage systemImageNamed:@"cat.fill"] ?: [UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"] tag:1];
         case 2: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Clean") image:[UIImage systemImageNamed:@"sparkles"] tag:2];
         case 3: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Backups") image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:3];
         default: return wq_home_tab_item();
@@ -10848,7 +10841,7 @@ static NSDictionary *wq_window_entry(UIViewController *vc)
 static UIViewController *wq_window_tab_root(NSUInteger tab)
 {
     switch (tab) {
-        case 1: return [WQAppsViewController new];
+        case 1: return wq_github_controller();
         case 2: return [WQCacheCleanerViewController new];
         case 3: return [WQPrismVaultViewController new];
         default: return [WQPrismHomeViewController new];

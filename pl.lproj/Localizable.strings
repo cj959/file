@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "Przesyłanie nie powiodło się: połączenie zostało przerwane. Zostaw WQ Files otwarte na ekranie, aż przesyłanie się zakończy.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Udostępnianie zatrzymane, bo WQ Files przeszło w tło. Przesyłanie, które jeszcze trwało, nie zostało ukończone.";
 "Compact List" = "Lista kompaktowa";
+"My Repos" = "My Repos";

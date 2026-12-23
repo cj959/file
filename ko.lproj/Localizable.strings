@@ -1458,3 +1458,4 @@
 "Upload failed: the connection was lost. Keep WQ Files open and on screen until the upload finishes." = "업로드 실패: 연결이 끊어졌습니다. 업로드가 끝날 때까지 WQ Files를 열어 화면에 둔 채로 두세요.";
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "WQ Files가 백그라운드로 전환되어 공유가 중단되었습니다. 진행 중이던 업로드는 완료되지 않았습니다.";
 "Compact List" = "간결한 목록";
+"My Repos" = "My Repos";
