@@ -1289,6 +1289,18 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     return (NSInteger)_items.count;
 }
 
+// The branch on screen, above the files. Set again on display so that the
+// system's header style does not change its capitals.
+- (NSString *)tableView:(UITableView *)__unused tableView titleForHeaderInSection:(NSInteger)__unused section
+{
+    return self.repo && self.branch ? [@"Branch: " stringByAppendingString:self.branch] : nil;
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayHeaderView:(UIView *)view forSection:(NSInteger)section
+{
+    ((UITableViewHeaderFooterView *)view).textLabel.text = [self tableView:tableView titleForHeaderInSection:section];
+}
+
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)__unused section
 {
     return _status;
@@ -1401,6 +1413,27 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
         actionProvider:^UIMenu *(NSArray *__unused suggested) {
         NSMutableArray *actions = [NSMutableArray array];
+        [actions addObject:[UIAction actionWithTitle:@"Branches" image:[UIImage systemImageNamed:@"arrow.triangle.branch"]
+            identifier:nil handler:^(UIAction *__unused a) {
+            WQGHPush(weakSelf, @"Branches", ^(WQGHRows done) {
+                WQGHPages([api stringByAppendingString:@"/branches?per_page=100"], nil, 1, [NSMutableArray array],
+                    ^(id json, NSString *error) {
+                    NSMutableArray *rows = [NSMutableArray array];
+                    for (NSDictionary *entry in [json isKindOfClass:NSArray.class] ? json : @[]) {
+                        NSString *name = entry[@"name"];
+                        NSString *note = [name isEqualToString:repo[@"default_branch"]] ? @"Default" : @"";
+                        [rows addObject:WQGHRow(name, note, ^(UIViewController *list) {
+                            WQGitHubController *next = [[WQGitHubController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+                            next.repo = full;
+                            next.branch = name;
+                            next.path = @"";
+                            [list.navigationController pushViewController:next animated:YES];
+                        })];
+                    }
+                    done(rows, error);
+                });
+            });
+        }]];
         [actions addObject:[UIAction actionWithTitle:@"Rename" image:nil identifier:nil handler:^(UIAction *__unused a) {
             WQGHPrompt(weakSelf, @"New name", full, @"Rename", ^(NSString *name) {
                 [weakSelf wqRepo:@"PATCH" path:api body:@{@"name": name} done:@"Renamed."];
