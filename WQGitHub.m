@@ -83,6 +83,19 @@ __attribute__((constructor)) static void WQGHForgetOldSecrets(void)
 }
 @end
 
+// GitHub's replies to GETs, each with its ETag. Kept in memory only, and per
+// token, so one account is never answered with another's reply.
+static NSCache<NSString *, NSArray *> *WQGHReplies(void)
+{
+    static NSCache *replies;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        replies = [NSCache new];
+        replies.totalCostLimit = 16 * 1024 * 1024;
+    });
+    return replies;
+}
+
 static void WQGHSend(NSString *method, NSString *path, NSDictionary *body, BOOL raw, void (^done)(id result, NSString *error))
 {
     NSURL *url = [NSURL URLWithString:[@"https://api.github.com" stringByAppendingString:path]];
@@ -92,8 +105,19 @@ static void WQGHSend(NSString *method, NSString *path, NSDictionary *body, BOOL 
     request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     [request setValue:[@"Bearer " stringByAppendingString:WQGHToken() ?: @""] forHTTPHeaderField:@"Authorization"];
     [request setValue:raw ? @"application/vnd.github.raw+json" : @"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    // Ask "has this changed?": GitHub answers 304, with no body, if it has not.
+    NSString *key = !raw && [method isEqualToString:@"GET"] ? [NSString stringWithFormat:@"%@ %@", WQGHToken() ?: @"", path] : nil;
+    NSArray *kept = key ? [WQGHReplies() objectForKey:key] : nil;
+    if (kept) [request setValue:kept[0] forHTTPHeaderField:@"If-None-Match"];
     NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        if (kept && !error && status == 304) {
+            data = kept[1];
+            status = 200;
+        } else if (key && !error && status == 200 && data) {
+            NSString *tag = [(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"ETag"];
+            if (tag) [WQGHReplies() setObject:@[tag, data] forKey:key cost:data.length];
+        }
         id json = data && !(raw && status < 300) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         NSString *problem = error.localizedDescription;
         if (!problem && (status < 200 || status > 299)) {
