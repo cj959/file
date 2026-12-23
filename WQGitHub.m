@@ -1098,7 +1098,9 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     // _items is what the table shows: the folder, or the matches while typing.
     NSArray<NSDictionary *> *_folder, *_tree;
     NSString *_folderStatus;
-    BOOL _treeLoading, _treeCut;
+    BOOL _treeLoading, _treeCut, _treeStale;
+    // Goes up on every load, so that an older answer cannot replace a newer one.
+    NSUInteger _generation;
 }
 
 - (void)viewDidLoad
@@ -1171,7 +1173,13 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     _folder = items;
     _folderStatus = status;
     [self.refreshControl endRefreshing];
+    // Reloading the table drops the selection: put it back by path.
+    NSArray *selected = self.tableView.isEditing ? [self wqSelected] : nil;
     [self wqFilter];
+    for (NSUInteger row = 0; selected.count && row < _items.count; row++)
+        if ([selected containsObject:_items[row][@"path"]])
+            [self.tableView selectRowAtIndexPath:[NSIndexPath indexPathForRow:(NSInteger)row inSection:0]
+                animated:NO scrollPosition:UITableViewScrollPositionNone];
 }
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)__unused controller
@@ -1193,6 +1201,8 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
         _status = @"Searching…";
         [self wqLoadTree];
     } else {
+        // Search the old tree until the new one arrives.
+        if (_treeStale) [self wqLoadTree];
         NSMutableArray *named = [NSMutableArray array], *others = [NSMutableArray array];
         for (NSDictionary *item in _tree) {
             BOOL all = YES, inName = YES;
@@ -1211,17 +1221,20 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     [self.tableView reloadData];
 }
 
-// The whole branch in one request, kept until the folder is reloaded.
+// The whole branch in one request, fetched again after the folder is reloaded.
 - (void)wqLoadTree
 {
     if (_treeLoading) return;
     _treeLoading = YES;
     __weak typeof(self) weakSelf = self;
+    NSUInteger generation = _generation;
     NSString *address = [NSString stringWithFormat:@"/repos/%@/git/trees/%@?recursive=1", self.repo, WQGHQuery(self.branch)];
     WQGHSend(@"GET", address, nil, NO, ^(id json, NSString *error) {
         typeof(self) list = weakSelf;
         if (!list) return;
         list->_treeLoading = NO;
+        // Asked before the latest load: ask again if a search still needs it.
+        if (generation != list->_generation) { [list wqFilter]; return; }
         if (![json isKindOfClass:NSDictionary.class] || ![json[@"tree"] isKindOfClass:NSArray.class]) {
             list->_status = error ?: @"Unexpected answer.";
             [list.tableView reloadData];
@@ -1236,6 +1249,7 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
                 @"type": folder ? @"dir" : @"file", @"sha": entry[@"sha"], @"size": entry[@"size"] ?: @0}];
         }
         list->_tree = found;
+        list->_treeStale = NO;
         list->_treeCut = [json[@"truncated"] boolValue];
         [list wqFilter];
     });
@@ -1249,18 +1263,27 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
         [self.branch stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
 }
 
+// The list on screen stays until the new one arrives.
 - (void)load
 {
-    _tree = nil;
-    if (!WQGHToken()) { [self show:@[] status:@"Tap Token to sign in."]; return; }
-    [self show:@[] status:@"Loading…"];
+    NSUInteger generation = ++_generation;
+    _treeStale = YES;
+    if (!WQGHToken()) { _tree = nil; [self show:@[] status:@"Tap Token to sign in."]; return; }
+    if (!_folder.count) [self show:@[] status:@"Loading…"];
     __weak typeof(self) weakSelf = self;
     void (^got)(id, NSString *) = ^(id json, NSString *error) {
-        if (![json isKindOfClass:NSArray.class]) { [weakSelf show:@[] status:error ?: @"Unexpected answer."]; return; }
+        typeof(self) list = weakSelf;
+        if (!list || generation != list->_generation) return;
+        if (![json isKindOfClass:NSArray.class]) {
+            // A failed refresh keeps the old list, unless GitHub says it is gone.
+            BOOL gone = [error hasPrefix:@"GitHub said 404."];
+            [list show:gone ? @[] : list->_folder ?: @[] status:error ?: @"Unexpected answer."];
+            return;
+        }
         NSSortDescriptor *kind = [NSSortDescriptor sortDescriptorWithKey:@"type" ascending:YES];
         NSSortDescriptor *name = [NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedStandardCompare:)];
-        NSArray *items = weakSelf.repo ? [json sortedArrayUsingDescriptors:@[kind, name]] : json;
-        [weakSelf show:items status:[items count] ? nil : @"Nothing here."];
+        NSArray *items = list.repo ? [json sortedArrayUsingDescriptors:@[kind, name]] : json;
+        [list show:items status:[items count] ? nil : @"Nothing here."];
     };
     if (self.repo) WQGHSend(@"GET", [self apiPath], nil, NO, got);
     else WQGHPages([self apiPath], nil, 1, [NSMutableArray array], got);
@@ -1278,7 +1301,8 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
     [alert addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *__unused a) {
         BOOL saved = WQGHSetToken([weakAlert.textFields.firstObject.text
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
-        if (saved) [weakSelf load];
+        // Another account must not see the previous one's list.
+        if (saved) { [weakSelf show:@[] status:@"Loading…"]; [weakSelf load]; }
         else [weakSelf show:@[] status:@"The token could not be saved to the Keychain."];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
