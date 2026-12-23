@@ -1176,6 +1176,12 @@ static BOOL wq_is_app_backup_folder(NSString *path)
     return root.length && [WQCanonicalVarPath(path.stringByStandardizingPath.stringByDeletingLastPathComponent) isEqualToString:root];
 }
 
+// The sort settings in one number: a list sorted under another one is stale.
+static NSInteger wq_sort_signature(void)
+{
+    return (NSInteger)wq_sort_key() * 4 + (wq_sort_ascending() ? 2 : 0) + (wq_folders_first() ? 1 : 0);
+}
+
 static NSArray<WQItem *> *wq_sorted_items(NSArray<WQItem *> *items, BOOL newestFirst)
 {
     WQSortKey key = wq_sort_key();
@@ -4255,7 +4261,7 @@ static NSSet<NSString *> *wq_backed_up_bundle_ids(void)
     // folder of tens of thousands of items on every keystroke.
     // The sort settings are shared by every folder screen: one that is still
     // open underneath has to notice a change made in another.
-    NSInteger sortedBy = (NSInteger)wq_sort_key() * 4 + (wq_sort_ascending() ? 2 : 0) + (wq_folders_first() ? 1 : 0);
+    NSInteger sortedBy = wq_sort_signature();
     if (!_sortedAll || sortedBy != _sortedBy) {
         _sortedAll = wq_sorted_items(_all ?: @[], wq_is_app_backup_folder(_path));
         _sortedBy = sortedBy;
@@ -5101,6 +5107,11 @@ static NSSet<NSString *> *wq_backed_up_bundle_ids(void)
         }
         // The Backed Up filter's list, read here with the listing.
         NSSet *backedUp = [path.lastPathComponent isEqualToString:@"Application"] ? wq_backed_up_bundle_ids() : nil;
+        // Sorted and typed here: in a large folder both held up the main thread.
+        NSInteger sortedBy = wq_sort_signature();
+        NSArray<WQItem *> *sorted = wq_sorted_items(items, wq_is_app_backup_folder(path));
+        if (wq_thumbnails_on())
+            for (WQItem *item in items) item.thumbnailState = wq_thumbnail_kind(item) != WQThumbnailNone ? 2 : 1;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (generation != self->_scanGeneration) return;
             self->_scanInFlight = NO;
@@ -5112,7 +5123,8 @@ static NSSet<NSString *> *wq_backed_up_bundle_ids(void)
                 return;
             }
             self->_all = items;
-            self->_sortedAll = nil;
+            self->_sortedAll = sorted;
+            self->_sortedBy = sortedBy;
             self->_backedUpIDs = backedUp;   // read again with the new listing
             self->_allEnumerated = haveFullPaths;
             [self applyFilter];
