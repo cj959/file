@@ -2347,6 +2347,15 @@ static void WQAppScanWatch(WQScanCancellation *cancellation, NSUInteger lastSeri
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController
 {
     _query = [searchController.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    // With thousands of rows, wait for a pause in typing. Clearing is at once.
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(wq_showMatches) object:nil];
+    if (_query.length && _apps.count > 1000)
+        [self performSelector:@selector(wq_showMatches) withObject:nil afterDelay:0.15 inModes:@[NSRunLoopCommonModes]];
+    else [self wq_showMatches];
+}
+
+- (void)wq_showMatches
+{
     [self rebuildVisibleApps];
     [self.tableView reloadData];
 }

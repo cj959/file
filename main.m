@@ -4190,6 +4190,15 @@ static NSString *wq_builtin_title_key(NSString *path, NSString *title);
 {
     NSString *q = [searchController.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
     _query = q.length ? q : nil;
+    // With thousands of rows, wait for a pause in typing. Clearing is at once.
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(wq_showMatches) object:nil];
+    if (_query.length && _all.count > 1000)
+        [self performSelector:@selector(wq_showMatches) withObject:nil afterDelay:0.15 inModes:@[NSRunLoopCommonModes]];
+    else [self wq_showMatches];
+}
+
+- (void)wq_showMatches
+{
     [self applyFilter];
     [self.tableView reloadData];
 }
