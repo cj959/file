@@ -3231,11 +3231,80 @@ static void WQApplyOpenOne(UIViewController *from, NSString *name, NSData *data)
     });
 }
 
+// A git bundle is a short text header followed by a pack. Sending that pack to
+// receive-pack, as git push does, keeps the commit IDs. It only creates a new
+// branch: the all-zero old ID makes GitHub refuse one that already exists.
+static void WQBundleSend(UIViewController *from, NSString *repo, NSString *branch, NSString *sha, NSData *pack)
+{
+    NSString *ref = [@"refs/heads/" stringByAppendingString:branch];
+    NSData *line = [[NSString stringWithFormat:@"%040d %@ %@%C report-status\n", 0, sha, ref, (unichar)0]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *body = [NSMutableData dataWithData:[[NSString stringWithFormat:@"%04lx", (unsigned long)line.length + 4]
+        dataUsingEncoding:NSUTF8StringEncoding]];
+    [body appendData:line];
+    [body appendData:[@"0000" dataUsingEncoding:NSUTF8StringEncoding]];
+    [body appendData:pack];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@.git/git-receive-pack", repo]]];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = body;
+    request.timeoutInterval = 300;
+    NSData *login = [[@"x-access-token:" stringByAppendingString:WQGHToken() ?: @""] dataUsingEncoding:NSUTF8StringEncoding];
+    [request setValue:[@"Basic " stringByAppendingString:[login base64EncodedStringWithOptions:0]] forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"application/x-git-receive-pack-request" forHTTPHeaderField:@"Content-Type"];
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSString *said = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        BOOL ok = status == 200 && [said containsString:@"unpack ok"]
+            && [said containsString:[NSString stringWithFormat:@"ok %@\n", ref]];
+        NSString *result = ok ? [NSString stringWithFormat:@"Created branch %@ in %@.", branch, repo]
+            : [NSString stringWithFormat:@"The bundle was not applied (%ld). %@", (long)status,
+               error.localizedDescription ?: said ?: @""];
+        dispatch_async(dispatch_get_main_queue(), ^{ WQGHTell(from, result); });
+    }];
+    task.delegate = [WQGHSameHost new];
+    [task resume];
+}
+
+static void WQBundleOpen(UIViewController *from, NSURL *url)
+{
+    NSData *data = WQApplyRead(url, WQApplyMaxPatchBytes);
+    NSData *blank = [@"\n\n" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange end = data ? [data rangeOfData:blank options:0 range:NSMakeRange(0, data.length)] : NSMakeRange(NSNotFound, 0);
+    NSString *header = end.location == NSNotFound ? nil
+        : [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, end.location)] encoding:NSUTF8StringEncoding];
+    NSString *sha = nil, *name = nil;
+    if ([header hasPrefix:@"# v2 git bundle\n"])
+        for (NSString *row in [header componentsSeparatedByString:@"\n"]) {
+            NSArray *parts = [row componentsSeparatedByString:@" "];
+            if (parts.count == 2 && [parts[0] length] == 40 && [parts[1] hasPrefix:@"refs/heads/"]) {
+                sha = parts[0];
+                name = [parts[1] substringFromIndex:11];
+                break;
+            }
+        }
+    if (!sha) { WQGHTell(from, @"This is not a bundle with a branch that WQ Files can read."); return; }
+    NSData *pack = [data subdataWithRange:NSMakeRange(NSMaxRange(end), data.length - NSMaxRange(end))];
+    WQApplyPickRepo(from, @"Apply Bundle To", ^(UIViewController *list, NSString *repo, NSString *base) {
+        WQGHPrompt(list, @"New Branch Name",
+            [NSString stringWithFormat:@"The bundle holds %@. Type a branch name that does not exist yet.", name], @"Create",
+            ^(NSString *text) {
+                if (!text.length || [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) {
+                    WQGHTell(list, @"That is not a usable branch name.");
+                    return;
+                }
+                WQBundleSend(list, repo, text, sha, pack);
+            });
+    });
+}
+
 void wq_github_open_shared(UIViewController *from, NSURL *url, void (^inspector)(void))
 {
     if (!from) return;
     NSString *name = url.lastPathComponent, *kind = url.pathExtension.lowercaseString;
     if ([kind isEqualToString:@"patch"] || [kind isEqualToString:@"diff"]) { WQApplyOpenPatch(from, url); return; }
+    if ([kind isEqualToString:@"bundle"]) { WQBundleOpen(from, url); return; }
     BOOL zip = [kind isEqualToString:@"zip"];
     NSData *data = WQApplyRead(url, WQApplyMaxBytes);
     void (^repository)(void) = ^{
