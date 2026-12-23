@@ -3286,7 +3286,7 @@ static void WQBundleOpen(UIViewController *from, NSURL *url)
         }
     if (!sha) { WQGHTell(from, @"This is not a bundle with a branch that WQ Files can read."); return; }
     NSData *pack = [data subdataWithRange:NSMakeRange(NSMaxRange(end), data.length - NSMaxRange(end))];
-    WQApplyPickRepo(from, @"Apply Bundle To", ^(UIViewController *list, NSString *repo, NSString *base) {
+    WQApplyPickRepo(from, @"Apply Bundle To", ^(UIViewController *list, NSString *repo, NSString *__unused base) {
         WQGHPrompt(list, @"New Branch Name",
             [NSString stringWithFormat:@"The bundle holds %@. Type a branch name that does not exist yet.", name], @"Create",
             ^(NSString *text) {
