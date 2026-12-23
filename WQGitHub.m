@@ -523,10 +523,11 @@ static NSDictionary *WQGHMenuRow(NSString *title, NSString *detail, WQGHTap tap,
 - (NSInteger)tableView:(UITableView *)__unused t numberOfRowsInSection:(NSInteger)__unused s { return (NSInteger)_rows.count; }
 - (NSString *)tableView:(UITableView *)__unused t titleForFooterInSection:(NSInteger)__unused s { return _status; }
 
-- (UITableViewCell *)tableView:(UITableView *)__unused t cellForRowAtIndexPath:(NSIndexPath *)indexPath
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
     NSDictionary *row = _rows[(NSUInteger)indexPath.row];
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    UITableViewCell *cell = [t dequeueReusableCellWithIdentifier:@"row"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"row"];
     cell.textLabel.text = row[@"title"];
     cell.textLabel.numberOfLines = 2;
     cell.detailTextLabel.text = row[@"detail"];
@@ -1206,9 +1207,13 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
                 animated:NO scrollPosition:UITableViewScrollPositionNone];
 }
 
-- (void)updateSearchResultsForSearchController:(UISearchController *)__unused controller
+- (void)updateSearchResultsForSearchController:(UISearchController *)controller
 {
-    [self wqFilter];
+    // With thousands of files, wait for a pause in typing. Clearing is at once.
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(wqFilter) object:nil];
+    if (controller.searchBar.text.length && _tree.count > 1000)
+        [self performSelector:@selector(wqFilter) withObject:nil afterDelay:0.15 inModes:@[NSRunLoopCommonModes]];
+    else [self wqFilter];
 }
 
 // Lists every file and folder in the repo whose path has all the typed words.
@@ -1231,8 +1236,8 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
         for (NSDictionary *item in _tree) {
             BOOL all = YES, inName = YES;
             for (NSString *word in words) {
-                if (![item[@"path"] localizedCaseInsensitiveContainsString:word]) all = NO;
-                if (![item[@"name"] localizedCaseInsensitiveContainsString:word]) inName = NO;
+                if (![item[@"path"] localizedCaseInsensitiveContainsString:word]) { all = NO; break; }
+                if (inName && ![item[@"name"] localizedCaseInsensitiveContainsString:word]) inName = NO;
             }
             if (all) [inName ? named : others addObject:item];
         }
@@ -1357,7 +1362,8 @@ static void WQBranchReview(UIViewController *from, NSString *repo, NSString *sou
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
     NSDictionary *item = _items[(NSUInteger)indexPath.row];
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"item"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"item"];
     UIListContentConfiguration *content = cell.defaultContentConfiguration;
     content.text = self.repo ? item[@"name"] : item[@"full_name"];
     NSString *symbol = !self.repo ? @"shippingbox" : [item[@"type"] isEqualToString:@"dir"] ? @"folder" : @"doc";

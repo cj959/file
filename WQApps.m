@@ -699,6 +699,15 @@ static BOOL wq_app_is_apple(WQAppItem *app)
 static NSString *wq_apps_index_letter(NSString *name)
 {
     if (!name.length) return @"#";
+    // Most names start in plain ASCII: answer without making new strings.
+    // (A following combining mark does not change the letter.)
+    unichar head = [name characterAtIndex:0];
+    if (head < 128) {
+        static NSString *const letters[] = {@"A", @"B", @"C", @"D", @"E", @"F", @"G", @"H", @"I", @"J", @"K", @"L", @"M",
+            @"N", @"O", @"P", @"Q", @"R", @"S", @"T", @"U", @"V", @"W", @"X", @"Y", @"Z"};
+        unichar upper = head >= 'a' && head <= 'z' ? head - 32 : head;
+        return upper >= 'A' && upper <= 'Z' ? letters[upper - 'A'] : @"#";
+    }
     NSString *first = [[name substringWithRange:[name rangeOfComposedCharacterSequenceAtIndex:0]]
                        stringByFoldingWithOptions:NSDiacriticInsensitiveSearch | NSCaseInsensitiveSearch locale:nil].uppercaseString;
     unichar c = first.length ? [first characterAtIndex:0] : 0;

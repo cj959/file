@@ -1213,6 +1213,15 @@ static NSArray<WQItem *> *wq_sorted_items(NSArray<WQItem *> *items, BOOL newestF
 static NSString *wq_index_letter(NSString *name)
 {
     if (!name.length) return @"#";
+    // Most names start in plain ASCII: answer without making new strings.
+    // (A following combining mark does not change the letter.)
+    unichar head = [name characterAtIndex:0];
+    if (head < 128) {
+        static NSString *const letters[] = {@"A", @"B", @"C", @"D", @"E", @"F", @"G", @"H", @"I", @"J", @"K", @"L", @"M",
+            @"N", @"O", @"P", @"Q", @"R", @"S", @"T", @"U", @"V", @"W", @"X", @"Y", @"Z"};
+        unichar upper = head >= 'a' && head <= 'z' ? head - 32 : head;
+        return upper >= 'A' && upper <= 'Z' ? letters[upper - 'A'] : @"#";
+    }
     NSString *first = [[name substringWithRange:[name rangeOfComposedCharacterSequenceAtIndex:0]]
                        stringByFoldingWithOptions:NSDiacriticInsensitiveSearch | NSCaseInsensitiveSearch locale:nil].uppercaseString;
     unichar c = first.length ? [first characterAtIndex:0] : 0;
@@ -4272,9 +4281,10 @@ static NSSet<NSString *> *wq_backed_up_bundle_ids(void)
         NSStringCompareOptions opts = NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch;
         NSString *q = _query;
         shown = [shown filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(WQItem *item, NSDictionary *__unused b) {
-            for (NSString *field in @[item.label ?: @"", item.name ?: @"", item.bundleID ?: @""])
-                if ([field rangeOfString:q options:opts].location != NSNotFound) return YES;
-            return NO;
+            NSString *label = item.label, *name = item.name, *bundle = item.bundleID;
+            return (label && [label rangeOfString:q options:opts].location != NSNotFound)
+                || (name && [name rangeOfString:q options:opts].location != NSNotFound)
+                || (bundle && [bundle rangeOfString:q options:opts].location != NSNotFound);
         }]];
     }
     _items = shown;
