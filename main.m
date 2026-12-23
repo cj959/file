@@ -6500,8 +6500,6 @@ static BOOL wq_windows_reopen(UIViewController *startScreen);
             left = kept;
             vc.navigationItem.leftBarButtonItems = kept.count ? kept : nil;
         }
-        if (depth == 0 && windows && !left.count)
-            vc.navigationItem.leftBarButtonItems = @[wq_windows_bar_item()];
         return;
     }
     if (homeAt != NSNotFound) return;
@@ -9917,8 +9915,8 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
 - (void)openTab:(NSInteger)index
 {
     // Each window has its own tabs (#121): the tool's tab of this window.
-    // Apps has no tab of its own: it opens on top of Home.
-    if (self.tabBarController && index != 1) {
+    // Only Clean has a tab: Apps and Backups open on top of Home.
+    if (self.tabBarController && index == 2) {
         self.tabBarController.selectedIndex = index;
         return;
     }
@@ -10805,7 +10803,7 @@ static UITabBarItem *wq_window_tab_item(NSUInteger tab)
         case 1: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"My Repos")
             image:[UIImage systemImageNamed:@"cat.fill"] ?: [UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"] tag:1];
         case 2: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Clean") image:[UIImage systemImageNamed:@"sparkles"] tag:2];
-        case 3: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Backups") image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] tag:3];
+        case 3: return [[UITabBarItem alloc] initWithTitle:WQLocalizedNullable(@"Windows") image:[UIImage systemImageNamed:@"square.on.square"] tag:3];
         default: return wq_home_tab_item();
     }
 }
@@ -11683,6 +11681,11 @@ void wq_open_in_new_window(UIViewController *from, NSString *path, NSString *tit
 
 - (BOOL)tabBarController:(UITabBarController *)tabBarController shouldSelectViewController:(UIViewController *)viewController
 {
+    // The last tab is a button: it opens the window switcher.
+    if (viewController.tabBarItem.tag == 3) {
+        [_windows showSwitcher];
+        return NO;
+    }
     if (viewController != tabBarController.selectedViewController) return YES;
     if (![viewController isKindOfClass:WQNavigationController.class]) return YES;
     WQNavigationController *nav = (WQNavigationController *)viewController;
@@ -11707,6 +11710,8 @@ void wq_open_in_new_window(UIViewController *from, NSString *path, NSString *tit
 {
     [super setSelectedIndex:selectedIndex];
     [_windows tabSelected];
+    // A window saved on the old Backups tab opens on Home.
+    if (selectedIndex == 3) self.selectedIndex = 0;
 }
 
 - (void)setSelectedViewController:(UIViewController *)selectedViewController
