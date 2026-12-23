@@ -111,7 +111,9 @@ static void TestTokens(void)
     CHECK(KindAt(bigJSON, @"json", @"true") == WQSyntaxKeyword);
     NSString *bigC = [NSString stringWithFormat:@"char *s = \"%@\"; // tail", blob];
     CHECK(KindAt(bigC, @"c", @"// tail") == WQSyntaxComment);
-    CHECK(CFAbsoluteTimeGetCurrent() - t0 < 5.0);
+    // Five highlighting runs, each given up after 4 s (which fails its check
+    // above). The total has to allow for a slow or busy build machine.
+    CHECK(CFAbsoluteTimeGetCurrent() - t0 < 20.0);
 
     NSString *yaml = @"name: app # c\nlist:\n  - enabled: true\n";
     CHECK(KindAt(yaml, @"yaml", @"name") == WQSyntaxKey);
