@@ -3107,8 +3107,17 @@ static void WQApplyPickRepo(UIViewController *from, NSString *title, void (^next
                     WQGHChoose(list, full, @[
                         WQGHChoice([@"Branch " stringByAppendingString:usual], ^{ next(list, full, usual); }),
                         WQGHChoice(@"Another Branch", ^{
-                            WQGHPrompt(list, @"Branch", full, @"Check", ^(NSString *text) {
-                                if (text.length) next(list, full, text);
+                            WQGHPush(list, @"Branches", ^(WQGHRows loaded) {
+                                WQGHPages([NSString stringWithFormat:@"/repos/%@/branches?per_page=100", full], nil, 1,
+                                    [NSMutableArray array], ^(id branches, NSString *problem) {
+                                    NSMutableArray *others = [NSMutableArray array];
+                                    for (NSDictionary *entry in [branches isKindOfClass:NSArray.class] ? branches : @[]) {
+                                        NSString *branch = entry[@"name"];
+                                        if (![branch isEqualToString:usual])
+                                            [others addObject:WQGHRow(branch, full, ^(UIViewController *page) { next(page, full, branch); })];
+                                    }
+                                    loaded(others, problem ?: (others.count ? nil : @"There are no other branches."));
+                                });
                             });
                         })]);
                 })];
