@@ -1,0 +1,40 @@
+workflows:
+  ios-wqfiles-build:
+    name: WQ Files iOS build
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: 26.0
+      vars:
+        # Set WQ_SKIP_PREFLIGHT: "1" here (or as an encrypted env var) to skip
+        # tests/run_all_tests.sh locally; leave unset to keep the test gate.
+        WQ_SKIP_PREFLIGHT: "0"
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: main
+          include: true
+    scripts:
+      - name: Show toolchain
+        script: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+      - name: Test and build (build.sh)
+        script: |
+          # build.sh runs tests/run_all_tests.sh first (unless
+          # WQ_SKIP_PREFLIGHT=1), then compiles, ad-hoc signs with
+          # entitlements.plist, and writes WQFiles.ipa.
+          bash ./build.sh
+    artifacts:
+      - WQFiles.ipa
+      - .work/tests/**/*.log
+    publishing:
+      email:
+        recipients:
+          - your_email@example.com
+        notify:
+          success: true
+          failure: true
