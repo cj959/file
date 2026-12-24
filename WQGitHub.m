@@ -3728,7 +3728,7 @@ static NSString *const kWQTerm = @"WQTerminal";
         [self print:@"git clone owner/repo   (do this first)\n"
             "git status | fetch | pull | log | show [rev] | diff <base> [head]\n"
             "git branch [-d name] | checkout [-b] name | switch [-c] name\n"
-            "git am [--3way] file | cherry-pick <full sha> | reset --hard <full sha|origin/x>\n"
+            "git am [--3way] file|--paste (no file lists Documents) | cherry-pick <full sha> | reset --hard <full sha|origin/x>\n"
             "git push [-u] [-f] [origin] [branch]\n"
             "gh repo list | gh pr list | gh pr create [title] | gh pr merge <n> | gh run list"];
         return nil;
@@ -3820,13 +3820,30 @@ static NSString *const kWQTerm = @"WQTerminal";
         return problem;
     }
     if ([cmd isEqual:@"am"]) {
-        if (!args.count) return @"which patch file? (use the paperclip)";
+        BOOL threeWay = [flags containsObject:@"--3way"] || [flags containsObject:@"-3"];
+        if ([flags containsObject:@"--paste"]) {
+            __block NSString *copied = nil;
+            WQTWait(^(dispatch_block_t finished) { copied = UIPasteboard.generalPasteboard.string; finished(); });
+            if (!copied.length) return @"the clipboard is empty";
+            // Copying often drops the last line break, which a patch needs.
+            return [self am:[copied hasSuffix:@"\n"] ? copied : [copied stringByAppendingString:@"\n"] threeWay:threeWay];
+        }
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!args.count) {
+            [self print:@"Patches in Documents:"];
+            for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:docs error:NULL])
+                if ([@[@"patch", @"diff"] containsObject:name.pathExtension.lowercaseString]) [self print:name];
+            return @"name one: git am --3way file.patch, or use --paste";
+        }
         NSString *path = args[0].stringByExpandingTildeInPath;
-        if (!path.isAbsolutePath)
-            path = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:path];
+        if (!path.isAbsolutePath) path = [docs stringByAppendingPathComponent:path];
+        // Not there: look for the same file name in Documents.
+        if (![NSFileManager.defaultManager fileExistsAtPath:path])
+            path = [docs stringByAppendingPathComponent:args[0].lastPathComponent];
         NSString *patch = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
-        return patch ? [self am:patch threeWay:[flags containsObject:@"--3way"] || [flags containsObject:@"-3"]]
-            : [@"cannot read " stringByAppendingString:path];
+        if (!patch) return @"patch not found or not text; copy its contents, then run: git am --3way --paste";
+        [self print:[@"Reading " stringByAppendingString:path]];
+        return [self am:patch threeWay:threeWay];
     }
     if ([cmd isEqual:@"cherry-pick"] && args.count) {
         NSString *path = [NSString stringWithFormat:@"%@/commits/%@", self.api, WQGHEscape(args[0])];
