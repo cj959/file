@@ -9038,6 +9038,11 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
     return self;
 }
 
+- (void)openTerminal
+{
+    [self presentViewController:wq_terminal_controller() animated:YES completion:nil];
+}
+
 - (void)viewDidLoad
 {
     [super viewDidLoad];
@@ -9051,7 +9056,12 @@ static void wq_present_go_to_path(UIViewController *host, void (^openFolder)(NSS
                                                            action:@selector(openSettings)];
     gear.accessibilityLabel = WQLocalizedNullable(@"Settings");
     // Windows is on the left, as on every other screen (willShowViewController).
-    self.navigationItem.rightBarButtonItems = @[gear, wq_recent_bar_button(self)];
+    UIBarButtonItem *terminal = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"terminal"]
+                                                                style:UIBarButtonItemStylePlain
+                                                               target:self
+                                                               action:@selector(openTerminal)];
+    terminal.accessibilityLabel = WQLocalizedNullable(@"Terminal");
+    self.navigationItem.rightBarButtonItems = @[gear, wq_recent_bar_button(self), terminal];
 
     [self buildInterface];
     [self rebuildLocations];

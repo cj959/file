@@ -1459,3 +1459,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Delingen ble stoppet fordi WQ Files gikk i bakgrunnen. En opplasting som fortsatt pågikk, ble ikke ferdig.";
 "Compact List" = "Kompakt liste";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

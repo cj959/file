@@ -1459,3 +1459,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Dijeljenje je zaustavljeno jer je WQ Files prešao u pozadinu. Prijenos koji je još trajao nije dovršen.";
 "Compact List" = "Kompaktni popis";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

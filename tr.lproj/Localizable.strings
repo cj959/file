@@ -1459,3 +1459,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "WQ Files arka plana geçtiği için paylaşım durdu. Hâlâ süren bir yükleme tamamlanmadı.";
 "Compact List" = "Kompakt liste";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

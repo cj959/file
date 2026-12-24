@@ -1459,3 +1459,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Se dejó de compartir porque WQ Files pasó a segundo plano. Una subida que seguía en curso no terminó.";
 "Compact List" = "Lista compacta";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

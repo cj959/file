@@ -1455,3 +1455,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "توقفت المشاركة لأن WQ Files انتقل إلى الخلفية. لم يكتمل رفع كان لا يزال جاريًا.";
 "Compact List" = "قائمة مضغوطة";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

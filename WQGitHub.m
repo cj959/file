@@ -6,6 +6,7 @@
 //
 
 #import "WQGitHub.h"
+#import "WQTerminal.h"
 #import "WQPatch.h"
 #import "WQReport.h"
 #import "WQDiff.h"
@@ -3423,4 +3424,457 @@ void wq_github_open_shared(UIViewController *from, NSURL *url, void (^inspector)
 UIViewController *wq_github_controller(void)
 {
     return [[WQGitHubController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+#pragma mark - Terminal
+
+// git and gh commands over the GitHub API. There is no clone on the device:
+// commits are made on GitHub but no branch moves until "git push".
+
+static void WQTWait(void (^start)(dispatch_block_t finished))
+{
+    dispatch_semaphore_t wait = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{ start(^{ dispatch_semaphore_signal(wait); }); });
+    dispatch_semaphore_wait(wait, DISPATCH_TIME_FOREVER);
+}
+
+// Off the main thread only.
+static id WQTReq(NSString *method, NSString *path, NSDictionary *body, BOOL raw, NSString **problem)
+{
+    __block id out = nil;
+    __block NSString *failed = nil;
+    WQTWait(^(dispatch_block_t finished) {
+        WQGHSend(method, path, body, raw, ^(id result, NSString *error) { out = result; failed = error; finished(); });
+    });
+    if (failed && problem) *problem = failed;
+    return out;
+}
+
+static NSString *WQTDiff(NSString *path, NSString **problem)
+{
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[@"https://api.github.com" stringByAppendingString:path]]];
+    [request setValue:[@"Bearer " stringByAppendingString:WQGHToken() ?: @""] forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"application/vnd.github.diff" forHTTPHeaderField:@"Accept"];
+    dispatch_semaphore_t wait = dispatch_semaphore_create(0);
+    __block NSString *out = nil, *failed = nil;
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        if (status == 200 && data) out = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!out) failed = error.localizedDescription ?: [NSString stringWithFormat:@"GitHub said %ld.", (long)status];
+        dispatch_semaphore_signal(wait);
+    }];
+    task.delegate = [WQGHSameHost new];
+    [task resume];
+    dispatch_semaphore_wait(wait, DISPATCH_TIME_FOREVER);
+    if (failed && problem) *problem = failed;
+    return out;
+}
+
+static NSString *const kWQTerm = @"WQTerminal";
+
+@interface WQTerminal : UIViewController <UITextFieldDelegate, UIDocumentPickerDelegate>
+@end
+
+@implementation WQTerminal {
+    UITextView *_out;
+    UITextField *_in;
+    // "repo", "branch", and "heads": repo:branch -> {sha, up}
+    NSMutableDictionary *_state;
+    dispatch_queue_t _queue;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = @"Terminal";
+    self.view.backgroundColor = UIColor.blackColor;
+    _queue = dispatch_queue_create("wq.terminal", DISPATCH_QUEUE_SERIAL);
+    NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:kWQTerm];
+    _state = [NSMutableDictionary dictionaryWithDictionary:saved ?: @{}];
+    _out = [UITextView new];
+    _out.editable = NO;
+    _out.backgroundColor = UIColor.blackColor;
+    _out.textColor = UIColor.greenColor;
+    _out.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    _in = [UITextField new];
+    _in.delegate = self;
+    _in.font = _out.font;
+    _in.textColor = UIColor.whiteColor;
+    _in.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"$ git …  (help)"
+        attributes:@{NSForegroundColorAttributeName: UIColor.grayColor}];
+    _in.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    _in.autocorrectionType = UITextAutocorrectionTypeNo;
+    _in.smartDashesType = UITextSmartDashesTypeNo;
+    _in.smartQuotesType = UITextSmartQuotesTypeNo;
+    _in.keyboardType = UIKeyboardTypeASCIICapable;
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_out, _in]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10],
+        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
+        [_in.heightAnchor constraintEqualToConstant:36]]];
+    if (@available(iOS 15.0, *))
+        [stack.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor constant:-6].active = YES;
+    else
+        [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-6].active = YES;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"paperclip"]
+        style:UIBarButtonItemStylePlain target:self action:@selector(attach)];
+    [self print:@"Type help. Paste several lines to run them in order."];
+}
+
+- (void)print:(NSString *)text
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_out.text = [NSString stringWithFormat:@"%@%@\n", self->_out.text ?: @"", text];
+        [self->_out scrollRangeToVisible:NSMakeRange(self->_out.text.length, 0)];
+    });
+}
+
+// The paperclip: a patch from Files, its path put on the command line.
+- (void)attach
+{
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)__unused picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
+{
+    _in.text = [NSString stringWithFormat:@"git am --3way \"%@\"", urls.firstObject.path];
+}
+
+// A one-line field would join pasted lines, so run them from here.
+- (BOOL)textField:(UITextField *)__unused field shouldChangeCharactersInRange:(NSRange)__unused range replacementString:(NSString *)string
+{
+    if (![string containsString:@"\n"]) return YES;
+    [self runLines:string];
+    return NO;
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)field
+{
+    [self runLines:field.text ?: @""];
+    field.text = @"";
+    return NO;
+}
+
+// Like &&: the first failure stops the rest.
+- (void)runLines:(NSString *)text
+{
+    dispatch_async(_queue, ^{
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            NSArray *words = WQTermWords(line);
+            if (words && !words.count) continue;
+            [self print:[@"$ " stringByAppendingString:line]];
+            NSString *problem = words ? [self run:words] : @"unclosed quote";
+            [NSUserDefaults.standardUserDefaults setObject:self->_state forKey:kWQTerm];
+            if (problem) { [self print:[@"error: " stringByAppendingString:problem]]; break; }
+        }
+    });
+}
+
+- (NSString *)api { return [@"/repos/" stringByAppendingString:_state[@"repo"] ?: @""]; }
+
+- (NSDictionary *)head:(NSString *)name { return _state[@"heads"][[NSString stringWithFormat:@"%@:%@", _state[@"repo"], name]]; }
+
+- (void)setHead:(NSString *)name sha:(NSString *)sha up:(NSString *)up
+{
+    NSMutableDictionary *heads = [NSMutableDictionary dictionaryWithDictionary:_state[@"heads"] ?: @{}];
+    NSString *key = [NSString stringWithFormat:@"%@:%@", _state[@"repo"], name];
+    if (sha) heads[key] = @{@"sha": sha, @"up": up ?: @""};
+    else [heads removeObjectForKey:key];
+    _state[@"heads"] = heads;
+}
+
+- (NSString *)remote:(NSString *)branch problem:(NSString **)problem
+{
+    id ref = WQTReq(@"GET", [NSString stringWithFormat:@"%@/git/ref/heads/%@", self.api, WQGHEscape(branch)], nil, NO, problem);
+    return [ref isKindOfClass:NSDictionary.class] ? ref[@"object"][@"sha"] : nil;
+}
+
+// A local branch, else origin's, which then becomes local.
+- (NSString *)checkout:(NSString *)name
+{
+    if (![self head:name]) {
+        NSString *problem = nil, *sha = [self remote:name problem:&problem];
+        if (!sha) return problem ?: @"no such branch";
+        [self setHead:name sha:sha up:sha];
+    }
+    _state[@"branch"] = name;
+    [self print:[NSString stringWithFormat:@"Switched to branch '%@'", name]];
+    return nil;
+}
+
+- (NSString *)pull
+{
+    NSString *name = _state[@"branch"], *problem = nil, *sha = [self remote:name problem:&problem];
+    NSDictionary *head = [self head:name];
+    if (!sha) return problem ?: @"not on origin";
+    if ([sha isEqual:head[@"sha"]] || [sha isEqual:head[@"up"]]) {
+        [self print:@"Already up to date."];
+        return nil;
+    }
+    if (![head[@"sha"] isEqual:head[@"up"]]) return @"branches have diverged; push to a new branch or reset --hard";
+    [self setHead:name sha:sha up:sha];
+    [self print:[NSString stringWithFormat:@"Fast-forwarded to %@", [sha substringToIndex:7]]];
+    return nil;
+}
+
+// --3way: where the patch no longer fits, merge it from the blob it was made from.
+- (NSString *)merge:(NSMutableDictionary *)file tree:(NSDictionary *)tree base:(NSString *)want at:(NSString *)parent
+{
+    NSString *path = file[@"old"], *problem = nil;
+    NSData *now = WQTReq(@"GET", [NSString stringWithFormat:@"%@/git/blobs/%@", self.api, tree[path][@"sha"]], nil, YES, &problem);
+    if (!now) return problem;
+    NSString *ours = [[NSString alloc] initWithData:now encoding:NSUTF8StringEncoding];
+    if (!ours.length || WQPatchApply(ours, file, NULL)) return nil;
+    NSArray *log = WQTReq(@"GET", [NSString stringWithFormat:@"%@/commits?path=%@&sha=%@&per_page=30",
+        self.api, WQGHQuery(path), parent], nil, NO, &problem);
+    for (NSDictionary *commit in log) {
+        NSDictionary *found = WQTReq(@"GET", [NSString stringWithFormat:@"%@/contents/%@?ref=%@",
+            self.api, WQGHEscape(path), commit[@"sha"]], nil, NO, NULL);
+        if (![found isKindOfClass:NSDictionary.class] || ![found[@"sha"] hasPrefix:want]) continue;
+        NSData *old = WQTReq(@"GET", [NSString stringWithFormat:@"%@/git/blobs/%@", self.api, found[@"sha"]], nil, YES, &problem);
+        NSString *base = old ? [[NSString alloc] initWithData:old encoding:NSUTF8StringEncoding] : nil;
+        NSString *theirs = base ? WQPatchApply(base, file, NULL) : nil;
+        NSArray *merged = theirs ? WQTermMerge(WQPatchLines(base), WQPatchLines(ours), WQPatchLines(theirs)) : nil;
+        if (!merged) return [@"CONFLICT in " stringByAppendingString:path];
+        NSNumber *open = @(![ours hasSuffix:@"\n"]);
+        file[@"hunks"] = @[@{@"start": @1, @"old": WQPatchLines(ours), @"new": merged, @"oldOpen": open, @"newOpen": open}];
+        [self print:[@"Auto-merged " stringByAppendingString:path]];
+        return nil;
+    }
+    return problem ?: [path stringByAppendingString:@": patch fails and its base version was not found"];
+}
+
+// One mail becomes one commit on parent. Returns why not.
+- (NSString *)commit:(NSDictionary *)mail on:(NSString **)parent threeWay:(BOOL)threeWay
+{
+    NSString *git = [self.api stringByAppendingString:@"/git"], *problem = nil;
+    NSArray *files = WQPatchParse(mail[@"diff"], &problem);
+    if (!files) return problem;
+    NSDictionary *at = WQTReq(@"GET", [NSString stringWithFormat:@"%@/commits/%@", git, *parent], nil, NO, &problem);
+    if (!at) return problem;
+    NSDictionary *listing = WQTReq(@"GET", [NSString stringWithFormat:@"%@/trees/%@?recursive=1", git, at[@"tree"][@"sha"]], nil, NO, &problem);
+    if (!listing) return problem;
+    if ([listing[@"truncated"] boolValue]) return @"repository is too large";
+    NSMutableDictionary *tree = [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in listing[@"tree"])
+        if (![entry[@"type"] isEqual:@"tree"]) tree[entry[@"path"]] = entry;
+    NSDictionary *bases = WQTermBases(mail[@"diff"]);
+    for (NSMutableDictionary *file in threeWay ? files : @[]) {
+        NSString *old = file[@"old"];
+        if (old && tree[old] && bases[old] && [file[@"hunks"] count]
+            && (problem = [self merge:file tree:tree base:bases[old] at:*parent])) return problem;
+    }
+    __block NSArray *changes = nil;
+    __block NSString *refused = nil;
+    WQTWait(^(dispatch_block_t finished) {
+        WQApplyPatch(files)(self->_state[@"repo"], tree, ^(NSArray *made, NSString *why) { changes = made; refused = why; finished(); });
+    });
+    if (refused || !changes.count) return refused ?: @"nothing to change";
+    NSMutableArray *entries = [NSMutableArray array];
+    WQTWait(^(dispatch_block_t finished) {
+        WQApplyUpload(git, changes, entries, ^(NSString *why) { refused = why; finished(); });
+    });
+    if (refused) return refused;
+    NSDictionary *made = WQTReq(@"POST", [git stringByAppendingString:@"/trees"],
+        @{@"base_tree": at[@"tree"][@"sha"], @"tree": entries}, NO, &problem);
+    if (!made) return problem;
+    NSString *message = mail[@"message"] ?: @"Apply patch";
+    NSMutableDictionary *body = [@{@"message": message, @"tree": made[@"sha"], @"parents": @[*parent]} mutableCopy];
+    if (mail[@"name"] && mail[@"email"]) {
+        NSMutableDictionary *author = [@{@"name": mail[@"name"], @"email": mail[@"email"]} mutableCopy];
+        NSDateFormatter *mailDate = [NSDateFormatter new];
+        mailDate.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        mailDate.dateFormat = @"EEE, d MMM yyyy HH:mm:ss Z";
+        NSDate *date = mail[@"date"] ? [mailDate dateFromString:mail[@"date"]] : nil;
+        if (date) author[@"date"] = [[NSISO8601DateFormatter new] stringFromDate:date];
+        body[@"author"] = author;
+    }
+    NSDictionary *commit = WQTReq(@"POST", [git stringByAppendingString:@"/commits"], body, NO, &problem);
+    if (!commit) return problem;
+    *parent = commit[@"sha"];
+    [self print:[@"Applying: " stringByAppendingString:[message componentsSeparatedByString:@"\n"].firstObject]];
+    return nil;
+}
+
+// All patches apply or the branch is left alone.
+- (NSString *)am:(NSString *)patch threeWay:(BOOL)threeWay
+{
+    NSString *name = _state[@"branch"], *sha = [self head:name][@"sha"];
+    for (NSString *mail in WQTermMails(patch)) {
+        NSString *problem = [self commit:WQTermMail(mail) on:&sha threeWay:threeWay];
+        if (problem) return problem;
+    }
+    [self setHead:name sha:sha up:[self head:name][@"up"]];
+    return nil;
+}
+
+- (NSString *)run:(NSArray<NSString *> *)w
+{
+    if ([w[0] isEqual:@"clear"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ self->_out.text = @""; });
+        return nil;
+    }
+    if ([w[0] isEqual:@"help"]) {
+        [self print:@"git clone owner/repo   (do this first)\n"
+            "git status | fetch | pull | log | show [rev] | diff <base> [head]\n"
+            "git branch [-d name] | checkout [-b] name | switch [-c] name\n"
+            "git am [--3way] file | cherry-pick <full sha> | reset --hard <full sha|origin/x>\n"
+            "git push [-u] [-f] [origin] [branch]\n"
+            "gh repo list | gh pr list | gh pr create [title] | gh pr merge <n> | gh run list"];
+        return nil;
+    }
+    if (!WQGHToken()) return @"sign in first: My Repos, then Token";
+    if (w.count < 2) return @"unknown command (try help)";
+    NSString *tool = w[0], *cmd = w[1], *problem = nil;
+    NSMutableArray<NSString *> *args = [NSMutableArray array], *flags = [NSMutableArray array];
+    for (NSString *word in [w subarrayWithRange:NSMakeRange(2, w.count - 2)])
+        [([word hasPrefix:@"-"] ? flags : args) addObject:word];
+
+    if ([tool isEqual:@"git"] && [cmd isEqual:@"clone"] && args.count) {
+        NSString *repo = [args[0] stringByReplacingOccurrencesOfString:@"https://github.com/" withString:@""];
+        if ([repo hasSuffix:@".git"]) repo = [repo substringToIndex:repo.length - 4];
+        NSDictionary *info = WQTReq(@"GET", [@"/repos/" stringByAppendingString:WQGHEscape(repo)], nil, NO, &problem);
+        if (!info) return problem;
+        _state[@"repo"] = info[@"full_name"];
+        return [self checkout:info[@"default_branch"]];
+    }
+    if ([tool isEqual:@"gh"] && [cmd isEqual:@"repo"]) {
+        for (NSDictionary *r in WQTReq(@"GET", @"/user/repos?per_page=50&sort=pushed", nil, NO, &problem)) [self print:r[@"full_name"]];
+        return problem;
+    }
+    if (!_state[@"repo"]) return @"no repository; run: git clone owner/repo";
+    NSString *branch = _state[@"branch"], *sha = [self head:branch][@"sha"];
+    if (!sha) return @"no branch; run git clone again";
+
+    if ([tool isEqual:@"gh"]) {
+        NSString *sub = args.firstObject, *pulls = [self.api stringByAppendingString:@"/pulls"];
+        if ([cmd isEqual:@"pr"] && [sub isEqual:@"list"]) {
+            for (NSDictionary *p in WQTReq(@"GET", pulls, nil, NO, &problem)) [self print:[NSString stringWithFormat:@"#%@ %@", p[@"number"], p[@"title"]]];
+        } else if ([cmd isEqual:@"pr"] && [sub isEqual:@"create"]) {
+            NSDictionary *info = WQTReq(@"GET", self.api, nil, NO, &problem);
+            if (!info) return problem;
+            NSDictionary *made = WQTReq(@"POST", pulls, @{@"title": args.count > 1 ? args[1] : branch,
+                @"head": branch, @"base": info[@"default_branch"]}, NO, &problem);
+            if (made) [self print:made[@"html_url"]];
+        } else if ([cmd isEqual:@"pr"] && [sub isEqual:@"merge"] && args.count > 1) {
+            if (WQTReq(@"PUT", [NSString stringWithFormat:@"%@/%ld/merge", pulls, (long)args[1].integerValue], @{}, NO, &problem))
+                [self print:@"Merged."];
+        } else if ([cmd isEqual:@"run"]) {
+            NSDictionary *runs = WQTReq(@"GET", [self.api stringByAppendingString:@"/actions/runs?per_page=10"], nil, NO, &problem);
+            for (NSDictionary *r in runs[@"workflow_runs"])
+                [self print:[NSString stringWithFormat:@"%@ %@ %@", r[@"name"], r[@"head_branch"], WQGHText(r[@"conclusion"])]];
+        } else return @"unsupported gh command (try help)";
+        return problem;
+    }
+    if (![tool isEqual:@"git"]) return @"only git and gh commands run here";
+
+    if ([cmd isEqual:@"checkout"] || [cmd isEqual:@"switch"]) {
+        if (!args.count) return @"which branch?";
+        if (![flags containsObject:@"-b"] && ![flags containsObject:@"-c"]) return [self checkout:args[0]];
+        if ([self head:args[0]] || [self remote:args[0] problem:NULL]) return @"a branch with that name already exists";
+        [self setHead:args[0] sha:sha up:nil];
+        return [self checkout:args[0]];
+    }
+    if ([cmd isEqual:@"pull"]) return [self pull];
+    if ([cmd isEqual:@"fetch"] || [cmd isEqual:@"status"]) {
+        NSString *origin = [self remote:branch problem:NULL];
+        [self print:[NSString stringWithFormat:@"%@, branch %@ at %@\n%@", _state[@"repo"], branch, [sha substringToIndex:7],
+            !origin ? @"Not on origin yet." : [origin isEqual:sha] ? @"Up to date with origin." : @"Differs from origin."]];
+        return nil;
+    }
+    if ([cmd isEqual:@"branch"]) {
+        if (args.count && ([flags containsObject:@"-d"] || [flags containsObject:@"-D"])) {
+            if ([args[0] isEqual:branch]) return @"cannot delete the current branch";
+            NSDictionary *head = [self head:args[0]];
+            if (!head) return @"no such local branch";
+            if (![flags containsObject:@"-D"] && ![head[@"sha"] isEqual:head[@"up"]]) return @"not pushed; use -D";
+            [self setHead:args[0] sha:nil up:nil];
+            return nil;
+        }
+        for (NSDictionary *b in WQTReq(@"GET", [self.api stringByAppendingString:@"/branches?per_page=100"], nil, NO, &problem))
+            [self print:[NSString stringWithFormat:@"%@ origin/%@", [b[@"name"] isEqual:branch] ? @"*" : @" ", b[@"name"]]];
+        return problem;
+    }
+    if ([cmd isEqual:@"log"]) {
+        for (NSDictionary *c in WQTReq(@"GET", [NSString stringWithFormat:@"%@/commits?sha=%@&per_page=20", self.api, sha], nil, NO, &problem))
+            [self print:[NSString stringWithFormat:@"%@ %@", [c[@"sha"] substringToIndex:7],
+                [c[@"commit"][@"message"] componentsSeparatedByString:@"\n"].firstObject]];
+        return problem;
+    }
+    if ([cmd isEqual:@"show"] || ([cmd isEqual:@"diff"] && args.count)) {
+        NSString *path = [cmd isEqual:@"show"]
+            ? [NSString stringWithFormat:@"%@/commits/%@", self.api, WQGHEscape(args.firstObject ?: sha)]
+            : [NSString stringWithFormat:@"%@/compare/%@...%@", self.api, WQGHEscape(args[0]), WQGHEscape(args.count > 1 ? args[1] : sha)];
+        NSString *diff = WQTDiff(path, &problem);
+        if (diff) [self print:diff];
+        return problem;
+    }
+    if ([cmd isEqual:@"am"]) {
+        if (!args.count) return @"which patch file? (use the paperclip)";
+        NSString *path = args[0].stringByExpandingTildeInPath;
+        if (!path.isAbsolutePath)
+            path = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:path];
+        NSString *patch = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+        return patch ? [self am:patch threeWay:[flags containsObject:@"--3way"] || [flags containsObject:@"-3"]]
+            : [@"cannot read " stringByAppendingString:path];
+    }
+    if ([cmd isEqual:@"cherry-pick"] && args.count) {
+        NSString *path = [NSString stringWithFormat:@"%@/commits/%@", self.api, WQGHEscape(args[0])];
+        NSDictionary *info = WQTReq(@"GET", path, nil, NO, &problem);
+        NSString *diff = info ? WQTDiff(path, &problem) : nil;
+        if (!diff) return problem;
+        NSString *picked = sha;
+        NSDictionary *mail = @{@"diff": diff, @"message": info[@"commit"][@"message"],
+            @"name": info[@"commit"][@"author"][@"name"], @"email": info[@"commit"][@"author"][@"email"]};
+        if ((problem = [self commit:mail on:&picked threeWay:YES])) return problem;
+        [self setHead:branch sha:picked up:[self head:branch][@"up"]];
+        return nil;
+    }
+    if ([cmd isEqual:@"reset"] && [flags containsObject:@"--hard"] && args.count) {
+        NSString *to = [args[0] hasPrefix:@"origin/"] ? [self remote:[args[0] substringFromIndex:7] problem:&problem]
+            : WQTReq(@"GET", [NSString stringWithFormat:@"%@/git/commits/%@", self.api, WQGHEscape(args[0])], nil, NO, &problem)[@"sha"];
+        if (!to) return problem ?: @"no such commit";
+        [self setHead:branch sha:to up:[self head:branch][@"up"]];
+        return nil;
+    }
+    if ([cmd isEqual:@"push"]) {
+        if (args.count && ![args[0] isEqual:@"origin"]) return @"the only remote is origin";
+        NSString *name = args.count > 1 ? args[1] : branch;
+        NSDictionary *head = [self head:name];
+        if (!head) return @"no such local branch";
+        NSString *origin = [self remote:name problem:NULL];
+        BOOL force = [flags containsObject:@"-f"] || [flags containsObject:@"--force"];
+        id done = origin
+            ? WQTReq(@"PATCH", [NSString stringWithFormat:@"%@/git/refs/heads/%@", self.api, WQGHEscape(name)],
+                @{@"sha": head[@"sha"], @"force": @(force)}, NO, &problem)
+            : WQTReq(@"POST", [self.api stringByAppendingString:@"/git/refs"],
+                @{@"ref": [@"refs/heads/" stringByAppendingString:name], @"sha": head[@"sha"]}, NO, &problem);
+        if (!done) return problem;
+        [self setHead:name sha:head[@"sha"] up:head[@"sha"]];
+        [self print:[NSString stringWithFormat:@"%@ -> origin/%@", [head[@"sha"] substringToIndex:7], name]];
+        return nil;
+    }
+    return @"unsupported git command (try help)";
+}
+@end
+
+UIViewController *wq_terminal_controller(void)
+{
+    UINavigationController *window = [[UINavigationController alloc] initWithRootViewController:[WQTerminal new]];
+    window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    window.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *))
+        window.sheetPresentationController.detents = @[UISheetPresentationControllerDetent.mediumDetent,
+            UISheetPresentationControllerDetent.largeDetent];
+    return window;
 }

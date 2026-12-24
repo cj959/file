@@ -1459,3 +1459,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Partajarea s-a oprit deoarece WQ Files a trecut în fundal. O încărcare aflată încă în desfășurare nu s-a terminat.";
 "Compact List" = "Listă compactă";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

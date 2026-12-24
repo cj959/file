@@ -117,6 +117,7 @@ compile_run WQTextSupportTests tests/WQTextSupportTests.m
 compile_run WQCacheSafetyTests tests/WQCacheSafetyTests.m
 compile_run WQPlistEditorSupportTests tests/WQPlistEditorSupportTests.m
 compile_run WQThemeNamingTests tests/WQThemeNamingTests.m
+compile_run WQTerminalTests tests/WQTerminalTests.m -lz
 compile_run WQWindowsTests WQWindows.m tests/WQWindowsTests.m
 compile_run WQHexViewerHelpersTests tests/WQHexViewerHelpersTests.m
 compile_run WQArchiveTests WQArchive.m WQLocalization.m tests/WQArchiveTests.m -lz

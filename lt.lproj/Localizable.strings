@@ -1455,3 +1455,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Dalijimasis sustabdytas, nes WQ Files perėjo į foną. Dar vykęs įkėlimas nebuvo baigtas.";
 "Compact List" = "Kompaktiškas sąrašas";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

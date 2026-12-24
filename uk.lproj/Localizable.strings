@@ -1459,3 +1459,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Спільний доступ припинено, оскільки WQ Files перейшов у фоновий режим. Завантаження, що ще тривало, не завершилося.";
 "Compact List" = "Компактний список";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

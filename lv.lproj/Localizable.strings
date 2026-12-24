@@ -1459,3 +1459,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Kopīgošana tika apturēta, jo WQ Files pārgāja fonā. Augšupielāde, kas vēl notika, netika pabeigta.";
 "Compact List" = "Kompakts saraksts";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";

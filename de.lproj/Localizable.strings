@@ -1455,3 +1455,4 @@
 "Sharing stopped because WQ Files went to the background. An upload that was still running did not finish." = "Teilen beendet, weil WQ Files in den Hintergrund ging. Ein Upload, der noch lief, wurde nicht fertig.";
 "Compact List" = "Kompakte Liste";
 "My Repos" = "My Repos";
+"Terminal" = "Terminal";
